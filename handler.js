@@ -1,5 +1,23 @@
 const DEFAULT_REPO = "wushuai0802/myfinder-device-battery";
 const MAX_BODY_BYTES = 32768;
+const MAX_IMAGE_BODY_BYTES = 2621440;
+const MAX_IMAGES = 3;
+const MIN_IMAGE_BYTES = 16;
+const MAX_IMAGE_BYTES = 524288;
+const MAX_IMAGE_BASE64_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
+const IMAGE_ROUTE_PREFIX = "/images/v1/";
+const IMAGE_KEY_PREFIX = "img/v1/";
+const IMAGE_PATH_PATTERN = /^([0-9]{4}-(?:0[1-9]|1[0-2]))\/([0-9a-f]{32})\.(png|jpg|webp)$/;
+const IMAGE_TYPES = Object.freeze({
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+});
+const EXT_TO_MIME = Object.freeze({
+  png: "image/png",
+  jpg: "image/jpeg",
+  webp: "image/webp",
+});
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 const MAX_ADDRESSES = 10000;
@@ -57,8 +75,55 @@ function characters(text) {
   return Array.from(text);
 }
 
+function matchesImageMagic(mime, bytes) {
+  if (mime === "image/png") {
+    return bytes.byteLength >= 8
+      && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+  }
+  if (mime === "image/jpeg") {
+    return bytes.byteLength >= 4
+      && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff && bytes[3] >= 0xc0;
+  }
+  if (mime === "image/webp") {
+    return bytes.byteLength >= 12
+      && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+      && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  }
+  return false;
+}
+
+function decodeImages(rawImages) {
+  if (!Array.isArray(rawImages) || rawImages.length < 1 || rawImages.length > MAX_IMAGES) return null;
+  const decoded = [];
+  for (const item of rawImages) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const keys = Object.keys(item);
+    if (keys.length !== 2 || !Object.hasOwn(item, "mime") || !Object.hasOwn(item, "data")) return null;
+    if (typeof item.mime !== "string" || !Object.hasOwn(IMAGE_TYPES, item.mime)) return null;
+    if (typeof item.data !== "string" || item.data.length < 24 || item.data.length > MAX_IMAGE_BASE64_CHARS
+        || item.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(item.data)) {
+      return null;
+    }
+    let binary;
+    try { binary = atob(item.data); } catch { return null; }
+    if (binary.length < MIN_IMAGE_BYTES || binary.length > MAX_IMAGE_BYTES) return null;
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    if (!matchesImageMagic(item.mime, bytes)) return null;
+    decoded.push({ mime: item.mime, ext: IMAGE_TYPES[item.mime], bytes });
+  }
+  return decoded;
+}
+
+function imageMarkdown(urls) {
+  const lines = urls.map((url, index) => `![反馈图片 ${index + 1}](${url})`);
+  return `### 附带图片\n\n${lines.join("\n\n")}`;
+}
+
 async function readPayload(request, route = "/feedback") {
-  const limit = route === "/feedback/replies" ? 2048 : MAX_BODY_BYTES;
+  const withImages = route === "/feedback/with-images" || route === "/feedback/supplement/with-images";
+  const limit = route === "/feedback/replies" ? 2048 : withImages ? MAX_IMAGE_BODY_BYTES : MAX_BODY_BYTES;
   const length = request.headers.get("content-length");
   if (length !== null) {
     if (!/^\d+$/.test(length)) return { failure: error(400, "invalid") };
@@ -98,10 +163,11 @@ async function readPayload(request, route = "/feedback") {
     reader.releaseLock();
   }
 
-  const supplement = route === "/feedback/supplement";
+  const supplement = route === "/feedback/supplement" || route === "/feedback/supplement/with-images";
   const replies = route === "/feedback/replies";
-  const fields = replies ? ["schema", "numbers"] : supplement ? SUPPLEMENT_FIELDS
+  const baseFields = replies ? ["schema", "numbers"] : supplement ? SUPPLEMENT_FIELDS
     : payload?.schema === 2 ? [...FIELDS, "replyKey"] : FIELDS;
+  const fields = withImages ? [...baseFields, "images"] : baseFields;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)
       || Object.keys(payload).length !== fields.length
       || !fields.every((field) => Object.hasOwn(payload, field))) {
@@ -136,11 +202,17 @@ async function readPayload(request, route = "/feedback") {
       || /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.exec(payload.appVersion)?.[0] !== payload.appVersion) {
     return { failure: error(400, "invalid") };
   }
+  let images = [];
+  if (withImages) {
+    images = decodeImages(payload.images);
+    if (!images) return { failure: error(400, "invalid") };
+  }
   return {
     payload: {
       ...payload,
       description: cleanText(description),
       diagnostics: payload.diagnostics === null ? null : cleanText(payload.diagnostics),
+      images,
     },
   };
 }
@@ -177,8 +249,11 @@ async function equalHash(left, right) {
   return crypto.verify("HMAC", key, signature, encoder.encode(right));
 }
 
-function supplementContent(payload) {
+function supplementContent(payload, imageUrls = []) {
   let body = `${SUPPLEMENT_PREFIX}request=${payload.requestId} -->\n来自程序内补充 · 版本 ${payload.appVersion}\n\n**描述**\n${codeBlock(payload.description)}`;
+  if (imageUrls.length) {
+    body += `\n\n${imageMarkdown(imageUrls)}`;
+  }
   if (payload.diagnostics !== null) {
     body += `\n\n<details><summary>诊断信息</summary>\n\n${codeBlock(payload.diagnostics)}\n\n</details>`;
   }
@@ -219,13 +294,16 @@ function codeBlock(text) {
   return `${fence}\n${text}\n${fence}`;
 }
 
-function issueContent(payload) {
+function issueContent(payload, imageUrls = []) {
   const category = CATEGORIES[payload.category];
   const firstLine = characters(payload.description.split("\n", 1)[0]).slice(0, 40).join("");
   const title = characters(`[程序内反馈] ${category}：${firstLine}`
     .replace(/[\r\n\u2028\u2029]/g, " ").replace(/@/g, "＠").replace(/#/g, "＃"))
     .slice(0, 120).join("");
   let body = `来自程序内反馈 · 版本 ${payload.appVersion}\n\n**类型**：${category}\n\n**描述**\n${codeBlock(payload.description)}`;
+  if (imageUrls.length) {
+    body += `\n\n${imageMarkdown(imageUrls)}`;
+  }
   if (payload.diagnostics) {
     body += `\n\n<details><summary>诊断信息</summary>\n\n${codeBlock(payload.diagnostics)}\n\n</details>`;
   }
@@ -404,6 +482,8 @@ export function createHandler({
   maintainerId = 50058348,
   triageBotId = 41898282,
   replyReadBudget = 1200,
+  imageStore = null,
+  imageBaseUrl = null,
 } = {}) {
   if (typeof token === "string") token = token.trim();
   const devicePack = createDevicePackMirror(fetchImpl, now);
@@ -414,6 +494,7 @@ export function createHandler({
   const reserveSupplementAttempt = slidingQuota(30, HOUR);
   const reserveSupplementAddress = slidingQuota(10, DAY);
   const reserveSupplementGlobal = slidingQuota(20, HOUR);
+  const reserveImageRead = slidingQuota(120, MINUTE);
   let pausedUntil = 0;
   let latestRateLimit = null;
   // The creation quota stores only address hashes, success timestamps and pending counts.
@@ -705,7 +786,104 @@ export function createHandler({
     return json(200, { schema: 1, items });
   }
 
-  async function supplement(payload, info) {
+  function publicImageOrigin(requestUrl) {
+    const base = typeof imageBaseUrl === "string" && imageBaseUrl.trim() ? imageBaseUrl.trim() : requestUrl;
+    let parsed;
+    try { parsed = new URL(base); } catch { throw new RelayError("image_upload", 0, "invalid_origin"); }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      throw new RelayError("image_upload", 0, "invalid_origin");
+    }
+    return parsed.origin;
+  }
+
+  function randomHex16() {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function deleteImages(keys) {
+    if (!keys.length || !imageStore || typeof imageStore.delete !== "function") return;
+    await Promise.allSettled(keys.map((r2Key) => imageStore.delete(r2Key)));
+  }
+
+  async function uploadImages(images, origin, at) {
+    if (!images.length) return { keys: [], urls: [] };
+    const d = new Date(at);
+    const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+    const keys = [];
+    const urls = [];
+    try {
+      for (const image of images) {
+        const suffix = `${ym}/${randomHex16()}.${image.ext}`;
+        const r2Key = IMAGE_KEY_PREFIX + suffix;
+        await imageStore.put(r2Key, image.bytes, {
+          httpMetadata: {
+            contentType: image.mime,
+            cacheControl: "public, max-age=31536000, immutable",
+          },
+        });
+        keys.push(r2Key);
+        urls.push(`${origin}${IMAGE_ROUTE_PREFIX}${suffix}`);
+      }
+      return { keys, urls };
+    } catch {
+      await deleteImages(keys);
+      throw new RelayError("image_upload", 0, "storage");
+    }
+  }
+
+  function isDefiniteGithubRejection(failure) {
+    return failure instanceof RelayError && (
+      failure.kind === "paused"
+      || failure.kind === "redirect"
+      || (failure.kind === "http" && failure.status >= 400 && failure.status < 500 && failure.status !== 408)
+    );
+  }
+
+  async function serveImage(request, info, rawSuffix) {
+    const match = IMAGE_PATH_PATTERN.exec(rawSuffix);
+    if (!match || match[0] !== rawSuffix) return error(404, "invalid");
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return error(405, "invalid", { Allow: "GET, HEAD" });
+    }
+    if (!imageStore || typeof imageStore.get !== "function") return error(404, "invalid");
+    const key = await hashAddress(info);
+    const reservation = reserveImageRead(key, now());
+    if (reservation.retry) return limited(reservation.retry);
+    const r2Key = IMAGE_KEY_PREFIX + rawSuffix;
+    const ext = match[3];
+    let object;
+    try {
+      object = request.method === "HEAD" && typeof imageStore.head === "function"
+        ? await imageStore.head(r2Key) : await imageStore.get(r2Key);
+    } catch {
+      throw new RelayError("image_read", 0, "storage");
+    }
+    if (!object) return error(404, "invalid");
+    const etag = object.httpEtag || (typeof object.etag === "string" && object.etag ? `"${object.etag.replace(/^"+|"+$/g, "")}"` : null);
+    const headers = {
+      "Content-Type": EXT_TO_MIME[ext],
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      ...(etag ? { ETag: etag } : {}),
+      ...(Number.isSafeInteger(object.size) && object.size >= 0 ? { "Content-Length": String(object.size) } : {}),
+    };
+    if (matchesETag(request.headers.get("if-none-match"), etag)) {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      return new Response(null, { status: 304, headers });
+    }
+    if (request.method === "HEAD") {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      return new Response(null, { status: 200, headers });
+    }
+    const body = object.body !== undefined ? object.body : typeof object.arrayBuffer === "function" ? await object.arrayBuffer() : null;
+    if (body === null) return error(404, "invalid");
+    return new Response(body, { status: 200, headers });
+  }
+
+  async function supplement(payload, info, requestUrl) {
     const key = await hashAddress(info);
     const attempt = reserveSupplementAttempt(key, now());
     if (attempt.retry) return limited(attempt.retry);
@@ -737,9 +915,14 @@ export function createHandler({
       if (address.retry) return limited(address.retry);
       const global = reserveSupplementGlobal("global", now());
       if (global.retry) { address.release(); return limited(global.retry); }
+      let uploadedKeys = [];
       try {
+        const uploaded = payload.images.length
+          ? await uploadImages(payload.images, publicImageOrigin(requestUrl), at)
+          : { keys: [], urls: [] };
+        uploadedKeys = uploaded.keys;
         const { data: comment, status: createdStatus } = await githubJson(
-          "supplement_create", issueURL(number) + "/comments", "POST", supplementContent(payload),
+          "supplement_create", issueURL(number) + "/comments", "POST", supplementContent(payload, uploaded.urls),
         );
         const id = commentId(comment, "supplement_create", createdStatus);
         replyCache.delete(number);
@@ -747,10 +930,10 @@ export function createHandler({
       } catch (failure) {
         // Network/timeouts, 5xx and malformed successful responses may have created
         // a comment. Keep their reservations; a retry can discover the requestId.
-        if (failure instanceof RelayError && (failure.kind === "paused" || failure.kind === "redirect"
-            || (failure.kind === "http" && failure.status >= 400 && failure.status < 500 && failure.status !== 408))) {
+        if (failure instanceof RelayError && (failure.stage === "image_upload" || isDefiniteGithubRejection(failure))) {
           address.release();
           global.release();
+          await deleteImages(uploadedKeys);
         }
         throw failure;
       }
@@ -762,6 +945,7 @@ export function createHandler({
 
   return async (request, info) => {
     let isDevicePack = false;
+    let isImageRoute = false;
     try {
       const path = new URL(request.url).pathname;
       if (path.startsWith(DEVICE_PACK_PREFIX)) {
@@ -769,10 +953,22 @@ export function createHandler({
         // pathname stays encoded: never decode or reinterpret the filename.
         return devicePackResponse(await devicePack(request, info, path.slice(DEVICE_PACK_PREFIX.length)), request.method);
       }
+      if (path.startsWith(IMAGE_ROUTE_PREFIX)) {
+        isImageRoute = true;
+        // pathname stays encoded: never decode or reinterpret the storage path.
+        return await serveImage(request, info, path.slice(IMAGE_ROUTE_PREFIX.length));
+      }
       if (path === "/health") {
         return request.method === "GET" ? json(200, { ok: true }) : error(405, "invalid", { Allow: "GET" });
       }
-      if (!["/feedback", "/feedback/replies", "/feedback/supplement"].includes(path)) return error(404, "invalid");
+      const allowedPostRoutes = [
+        "/feedback",
+        "/feedback/with-images",
+        "/feedback/replies",
+        "/feedback/supplement",
+        "/feedback/supplement/with-images",
+      ];
+      if (!allowedPostRoutes.includes(path)) return error(404, "invalid");
       if (request.method !== "POST") return error(405, "invalid", { Allow: "POST" });
 
       const { payload, failure } = await readPayload(request, path);
@@ -783,14 +979,20 @@ export function createHandler({
         return await replies(payload, info);
       }
       if (disabled || typeof token !== "string" || !token) return error(503, "disabled");
+      if (payload.images.length && (!imageStore || typeof imageStore.put !== "function")) {
+        return error(503, "images_unavailable");
+      }
       const paused = pauseSeconds();
       if (paused) return error(503, "unavailable", { "Retry-After": String(paused) });
-      if (path === "/feedback/supplement") return await supplement(payload, info);
+      if (path === "/feedback/supplement" || path === "/feedback/supplement/with-images") {
+        return await supplement(payload, info, request.url);
+      }
 
       const key = await hashAddress(info);
       const at = now();
       const { entry, retry } = reserve(key, at);
       if (!entry) return limited(retry);
+      let uploadedKeys = [];
       try {
         // Both searches must succeed; an upstream error must never open the gate.
         const counts = await Promise.allSettled([
@@ -802,7 +1004,11 @@ export function createHandler({
         if (counts[0].value >= 20) return limited(3600);
         if (counts[1].value >= 200) return limited(86400);
 
-        const content = issueContent(payload);
+        const uploaded = payload.images.length
+          ? await uploadImages(payload.images, publicImageOrigin(request.url), at)
+          : { keys: [], urls: [] };
+        uploadedKeys = uploaded.keys;
+        const content = issueContent(payload, uploaded.urls);
         if (payload.schema === 2) {
           content.body += `\n\n${REPLY_NOTICE}\n<!-- myfinder-reply:v1 sha256=${await replyHash(payload.replyKey)} -->`;
         }
@@ -813,6 +1019,11 @@ export function createHandler({
         entry.successes.push(now());
         return json(201, { number: issue.number, url: `https://github.com/${repo}/issues/${issue.number}`,
           ...(payload.schema === 2 ? { replyAccess: true } : {}) });
+      } catch (failure) {
+        if (isDefiniteGithubRejection(failure)) {
+          await deleteImages(uploadedKeys);
+        }
+        throw failure;
       } finally {
         entry.pending--;
         if (!entry.pending && !entry.successes.length) addresses.delete(key);
@@ -820,10 +1031,12 @@ export function createHandler({
     } catch (failure) {
       logFailure(failure);
       let paused = 0;
-      try { if (!isDevicePack) paused = pauseSeconds(); } catch { /* Keep unexpected failures sanitized. */ }
+      try { if (!isDevicePack && !isImageRoute) paused = pauseSeconds(); } catch { /* Keep unexpected failures sanitized. */ }
       if (paused) return error(503, "unavailable", { "Retry-After": String(paused) });
       const response = error(502, "unavailable");
-      return isDevicePack ? devicePackResponse(response, request.method) : response;
+      if (isDevicePack) return devicePackResponse(response, request.method);
+      if (isImageRoute) return devicePackResponse(response, request.method);
+      return response;
     }
   };
 }

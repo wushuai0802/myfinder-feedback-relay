@@ -1,4 +1,5 @@
 const DEFAULT_REPO = "wushuai0802/myfinder-device-battery";
+const DEFAULT_IMAGE_ORIGIN = "https://myfinder-feedback-relay.wushuai591459380.workers.dev";
 const MAX_BODY_BYTES = 32768;
 const MAX_IMAGE_BODY_BYTES = 2621440;
 const MAX_IMAGES = 3;
@@ -77,13 +78,15 @@ function characters(text) {
 
 function matchesImageMagic(mime, bytes) {
   if (mime === "image/png") {
-    return bytes.byteLength >= 8
+    return bytes.byteLength >= 24
       && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+      && bytes[12] === 0x49 && bytes[13] === 0x48 && bytes[14] === 0x44 && bytes[15] === 0x52;
   }
   if (mime === "image/jpeg") {
-    return bytes.byteLength >= 4
-      && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff && bytes[3] >= 0xc0;
+    return bytes.byteLength >= 16
+      && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff && bytes[3] >= 0xc0
+      && bytes[bytes.byteLength - 2] === 0xff && bytes[bytes.byteLength - 1] === 0xd9;
   }
   if (mime === "image/webp") {
     return bytes.byteLength >= 12
@@ -786,11 +789,11 @@ export function createHandler({
     return json(200, { schema: 1, items });
   }
 
-  function publicImageOrigin(requestUrl) {
-    const base = typeof imageBaseUrl === "string" && imageBaseUrl.trim() ? imageBaseUrl.trim() : requestUrl;
+  function publicImageOrigin() {
+    const base = typeof imageBaseUrl === "string" && imageBaseUrl.trim() ? imageBaseUrl.trim() : DEFAULT_IMAGE_ORIGIN;
     let parsed;
     try { parsed = new URL(base); } catch { throw new RelayError("image_upload", 0, "invalid_origin"); }
-    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
       throw new RelayError("image_upload", 0, "invalid_origin");
     }
     return parsed.origin;
@@ -918,7 +921,7 @@ export function createHandler({
       let uploadedKeys = [];
       try {
         const uploaded = payload.images.length
-          ? await uploadImages(payload.images, publicImageOrigin(requestUrl), at)
+          ? await uploadImages(payload.images, publicImageOrigin(), at)
           : { keys: [], urls: [] };
         uploadedKeys = uploaded.keys;
         const { data: comment, status: createdStatus } = await githubJson(
@@ -1005,7 +1008,7 @@ export function createHandler({
         if (counts[1].value >= 200) return limited(86400);
 
         const uploaded = payload.images.length
-          ? await uploadImages(payload.images, publicImageOrigin(request.url), at)
+          ? await uploadImages(payload.images, publicImageOrigin(), at)
           : { keys: [], urls: [] };
         uploadedKeys = uploaded.keys;
         const content = issueContent(payload, uploaded.urls);

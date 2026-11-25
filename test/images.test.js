@@ -135,18 +135,23 @@ before(() => mock.method(globalThis, "fetch", () => {
 }));
 after(() => mock.restoreAll());
 
-test("POST /feedback/with-images uploads up to 3 images to R2, embeds Markdown before replyMarker, and serves GET/HEAD securely", async () => {
+test("POST /feedback/with-images uploads up to 3 images to R2, pins canonical origin, embeds Markdown before replyMarker, and serves GET/HEAD securely", async () => {
   const r2 = fakeR2();
   const github = fakeGithub();
   const handler = createHandler({ token: TOKEN, fetch: github.fetch, now: () => NOW, imageStore: r2, log: () => {} });
 
-  const response = await handler(postJson("/feedback/with-images", imagePayload({
-    images: [
-      { mime: "image/png", data: b64(PNG_BYTES) },
-      { mime: "image/jpeg", data: b64(JPEG_BYTES) },
-      { mime: "image/webp", data: b64(WEBP_BYTES) },
-    ],
-  })), ADDRESS);
+  // Even if caller sends an untrusted Host header, generated Markdown URLs MUST use the canonical relay origin.
+  const response = await handler(new Request("https://untrusted-host.invalid/feedback/with-images", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(imagePayload({
+      images: [
+        { mime: "image/png", data: b64(PNG_BYTES) },
+        { mime: "image/jpeg", data: b64(JPEG_BYTES) },
+        { mime: "image/webp", data: b64(WEBP_BYTES) },
+      ],
+    })),
+  }), ADDRESS);
 
   assert.equal(response.status, 201);
   assert.deepEqual(await response.json(), {
@@ -159,7 +164,8 @@ test("POST /feedback/with-images uploads up to 3 images to R2, embeds Markdown b
   const createCall = github.calls.find((c) => c.method === "POST");
   const createdBody = JSON.parse(createCall.body).body;
   assert.match(createdBody, /### 附带图片/);
-  const urls = [...createdBody.matchAll(/!\[反馈图片 \d+\]\((https:\/\/relay\.invalid\/images\/v1\/2026-11\/[0-9a-f]{32}\.(?:png|jpg|webp))\)/g)]
+  assert.ok(!createdBody.includes("untrusted-host.invalid"), "untrusted Host must never appear in issue Markdown");
+  const urls = [...createdBody.matchAll(/!\[反馈图片 \d+\]\((https:\/\/myfinder-feedback-relay\.wushuai591459380\.workers\.dev\/images\/v1\/2026-11\/[0-9a-f]{32}\.(?:png|jpg|webp))\)/g)]
     .map((m) => m[1]);
   assert.equal(urls.length, 3);
   assert.ok(urls[0].endsWith(".png"));
@@ -192,7 +198,7 @@ test("POST /feedback/with-images uploads up to 3 images to R2, embeds Markdown b
 test("POST /feedback/supplement/with-images uploads images and embeds them in supplement comment", async () => {
   const r2 = fakeR2();
   const github = fakeGithub();
-  const handler = createHandler({ token: TOKEN, fetch: github.fetch, now: () => NOW, imageStore: r2, log: () => {} });
+  const handler = createHandler({ token: TOKEN, fetch: github.fetch, now: () => NOW, imageStore: r2, imageBaseUrl: "https://relay.invalid", log: () => {} });
 
   const response = await handler(postJson("/feedback/supplement/with-images", {
     schema: 1,

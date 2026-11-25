@@ -3,7 +3,24 @@ main = "worker.js"
 compatibility_date = "2025-01-01"
 # The GitHub token is a secret: run `npx wrangler secret put FEEDBACK_GITHUB_TOKEN` yourself.
 # Never put it in this file.
-# Create the R2 bucket once before deploying: `npx wrangler r2 bucket create myfinder-feedback-images`
+# Create the R2 bucket once before deploying:
+#   npx wrangler r2 bucket create myfinder-feedback-images
+# Enforce free-tier storage expiry on the bucket (90-day object expiry + 1-day multipart cleanup):
+#   npx wrangler r2 bucket lifecycle add myfinder-feedback-images expire-images-90d img/v1/ --expire-days 90 -y
+#   npx wrangler r2 bucket lifecycle add myfinder-feedback-images abort-multipart-1d "" --abort-multipart-days 1 -y
+#   npx wrangler r2 bucket lifecycle add myfinder-feedback-images expire-quota-400d meta/quota/ --expire-days 400 -y
 [[r2_buckets]]
 binding = "FEEDBACK_IMAGES"
 bucket_name = "myfinder-feedback-images"
+
+# Strict R2 free-tier guardrails (Cloudflare R2 Free Tier: 10 GB storage, 1M Class A/mo, 10M Class B/mo):
+# - 1,500 images/month & 500 MiB/month hard cap persisted in R2 (with 90d expiry -> <= 1.5 GiB steady state, <= 16% of 10 GB)
+# - <= 3,000 Class A ops/month (<= 0.3% of 1M)
+# - Edge cache + origin read caps (60/min, 2,000/day per isolate) keep Class B far inside 10M/mo
+# - Set FEEDBACK_IMAGES_DISABLED = "1" for an immediate kill switch without affecting text-only feedback.
+[vars]
+FEEDBACK_IMAGES_DISABLED = "0"
+FEEDBACK_IMAGE_MONTHLY_MAX_COUNT = "1500"
+FEEDBACK_IMAGE_MONTHLY_MAX_BYTES = "524288000"
+FEEDBACK_IMAGE_ORIGIN_READS_PER_MIN = "60"
+FEEDBACK_IMAGE_ORIGIN_READS_PER_DAY = "2000"

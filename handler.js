@@ -8,6 +8,20 @@ const MAX_IMAGE_BYTES = 524288;
 const MAX_IMAGE_BASE64_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
 const IMAGE_ROUTE_PREFIX = "/images/v1/";
 const IMAGE_KEY_PREFIX = "img/v1/";
+const IMAGE_QUOTA_KEY_PREFIX = "meta/quota/";
+const IMAGE_QUOTA_CAS_RETRIES = 4;
+const DEFAULT_MONTHLY_IMAGE_COUNT_LIMIT = 1500;
+const DEFAULT_MONTHLY_IMAGE_BYTES_LIMIT = 500 * 1024 * 1024;
+const DEFAULT_IMAGE_ORIGIN_READS_PER_MIN = 60;
+const DEFAULT_IMAGE_ORIGIN_READS_PER_DAY = 2000;
+const IMAGE_CACHE_CONTROL = "public, max-age=2592000, immutable";
+const IMAGE_NOT_FOUND_CACHE_CONTROL = "public, max-age=60";
+const IMAGE_MEM_CACHE_MAX_ENTRIES = 16;
+const IMAGE_MEM_CACHE_MAX_ITEM_BYTES = 256 * 1024;
+const IMAGE_MEM_CACHE_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+const IMAGE_MEM_CACHE_TTL = 10 * 60 * 1000;
+const IMAGE_MEM_404_MAX_ENTRIES = 256;
+const IMAGE_MEM_404_TTL = 60 * 1000;
 const IMAGE_PATH_PATTERN = /^([0-9]{4}-(?:0[1-9]|1[0-2]))\/([0-9a-f]{32})\.(png|jpg|webp)$/;
 const IMAGE_TYPES = Object.freeze({
   "image/png": "png",
@@ -471,6 +485,25 @@ function createDevicePackMirror(fetchImpl, now) {
   };
 }
 
+function normalizeNonNegativeLimit(value, fallback) {
+  if (value === undefined) return fallback;
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+async function readR2Json(object) {
+  if (typeof object.text === "function") return JSON.parse(await object.text());
+  if (object.body instanceof Uint8Array) {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(object.body));
+  }
+  if (typeof object.arrayBuffer === "function") {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await object.arrayBuffer()));
+  }
+  if (object.body !== undefined && object.body !== null) {
+    return await new Response(object.body).json();
+  }
+  throw new Error("unreadable");
+}
+
 /**
  * Portable Fetch handler. info may be a hostname string or Deno's serve info.
  * Missing addresses share one bucket; forwarded headers are never trusted.
@@ -487,17 +520,33 @@ export function createHandler({
   replyReadBudget = 1200,
   imageStore = null,
   imageBaseUrl = null,
+  imagesDisabled = false,
+  imageCache = null,
+  monthlyImageCountLimit = DEFAULT_MONTHLY_IMAGE_COUNT_LIMIT,
+  monthlyImageBytesLimit = DEFAULT_MONTHLY_IMAGE_BYTES_LIMIT,
+  imageOriginReadsPerMin = DEFAULT_IMAGE_ORIGIN_READS_PER_MIN,
+  imageOriginReadsPerDay = DEFAULT_IMAGE_ORIGIN_READS_PER_DAY,
 } = {}) {
   if (typeof token === "string") token = token.trim();
+  const normalizedMonthlyImageCountLimit = normalizeNonNegativeLimit(monthlyImageCountLimit, DEFAULT_MONTHLY_IMAGE_COUNT_LIMIT);
+  const normalizedMonthlyImageBytesLimit = normalizeNonNegativeLimit(monthlyImageBytesLimit, DEFAULT_MONTHLY_IMAGE_BYTES_LIMIT);
+  const normalizedOriginReadsPerMin = normalizeNonNegativeLimit(imageOriginReadsPerMin, DEFAULT_IMAGE_ORIGIN_READS_PER_MIN);
+  const normalizedOriginReadsPerDay = normalizeNonNegativeLimit(imageOriginReadsPerDay, DEFAULT_IMAGE_ORIGIN_READS_PER_DAY);
   const devicePack = createDevicePackMirror(fetchImpl, now);
   const replyCache = new Map();
+  const imageMemCache = new Map();
+  let imageMemCacheBytes = 0;
+  const imageMem404 = new Map();
   const supplementLocks = new Map();
   const reserveRead = slidingQuota(30, HOUR);
   const reserveReplyUpstream = slidingQuota(replyReadBudget, HOUR);
   const reserveSupplementAttempt = slidingQuota(30, HOUR);
   const reserveSupplementAddress = slidingQuota(10, DAY);
   const reserveSupplementGlobal = slidingQuota(20, HOUR);
-  const reserveImageRead = slidingQuota(120, MINUTE);
+  const reserveImageRead = slidingQuota(30, MINUTE);
+  const reserveImageUploadAddress = slidingQuota(6, HOUR);
+  const reserveImageOriginReadMinute = slidingQuota(normalizedOriginReadsPerMin, MINUTE);
+  const reserveImageOriginReadDay = slidingQuota(normalizedOriginReadsPerDay, DAY);
   let pausedUntil = 0;
   let latestRateLimit = null;
   // The creation quota stores only address hashes, success timestamps and pending counts.
@@ -810,10 +859,146 @@ export function createHandler({
     await Promise.allSettled(keys.map((r2Key) => imageStore.delete(r2Key)));
   }
 
+  function scheduleBackground(context, promise) {
+    const safe = Promise.resolve(promise).catch(() => {});
+    if (context && typeof context.waitUntil === "function") {
+      try { context.waitUntil(safe); } catch { /* Best effort background cache write. */ }
+    }
+  }
+
+  function memCacheGet(r2Key, at) {
+    const entry = imageMemCache.get(r2Key);
+    if (!entry) return null;
+    if (entry.expires <= at) {
+      imageMemCache.delete(r2Key);
+      imageMemCacheBytes -= entry.bytes.byteLength;
+      return null;
+    }
+    return entry;
+  }
+
+  function memCachePut(r2Key, bytes, headers, etag, at) {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength > IMAGE_MEM_CACHE_MAX_ITEM_BYTES) return;
+    const existing = imageMemCache.get(r2Key);
+    if (existing) {
+      imageMemCache.delete(r2Key);
+      imageMemCacheBytes -= existing.bytes.byteLength;
+    }
+    for (const [k, v] of imageMemCache) {
+      if (v.expires <= at) {
+        imageMemCache.delete(k);
+        imageMemCacheBytes -= v.bytes.byteLength;
+      }
+    }
+    while (imageMemCache.size >= IMAGE_MEM_CACHE_MAX_ENTRIES
+        || imageMemCacheBytes + bytes.byteLength > IMAGE_MEM_CACHE_MAX_TOTAL_BYTES) {
+      const oldestKey = imageMemCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = imageMemCache.get(oldestKey);
+      imageMemCache.delete(oldestKey);
+      imageMemCacheBytes -= oldest.bytes.byteLength;
+    }
+    if (imageMemCacheBytes + bytes.byteLength > IMAGE_MEM_CACHE_MAX_TOTAL_BYTES) return;
+    imageMemCache.set(r2Key, { bytes, headers, etag, expires: at + IMAGE_MEM_CACHE_TTL });
+    imageMemCacheBytes += bytes.byteLength;
+  }
+
+  function mem404Has(r2Key, at) {
+    const expires = imageMem404.get(r2Key);
+    if (expires === undefined) return false;
+    if (expires <= at) {
+      imageMem404.delete(r2Key);
+      return false;
+    }
+    return true;
+  }
+
+  function mem404Put(r2Key, at) {
+    for (const [k, exp] of imageMem404) {
+      if (exp <= at) imageMem404.delete(k);
+    }
+    if (imageMem404.size >= IMAGE_MEM_404_MAX_ENTRIES) {
+      imageMem404.delete(imageMem404.keys().next().value);
+    }
+    imageMem404.set(r2Key, at + IMAGE_MEM_404_TTL);
+  }
+
+  async function readMonthlyImageQuota(ym) {
+    const quotaKey = `${IMAGE_QUOTA_KEY_PREFIX}${ym}.json`;
+    if (!imageStore || typeof imageStore.get !== "function") {
+      return { quotaKey, ym, exists: false, etag: null, images: 0, bytes: 0 };
+    }
+    let object;
+    try {
+      object = await imageStore.get(quotaKey);
+    } catch {
+      throw new RelayError("image_quota", 503, "storage");
+    }
+    if (!object) return { quotaKey, ym, exists: false, etag: null, images: 0, bytes: 0 };
+    let parsed;
+    try {
+      parsed = await readR2Json(object);
+    } catch {
+      throw new RelayError("image_quota", 503, "corrupt");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+        || !Number.isSafeInteger(parsed.images) || parsed.images < 0
+        || !Number.isSafeInteger(parsed.bytes) || parsed.bytes < 0) {
+      throw new RelayError("image_quota", 503, "corrupt");
+    }
+    const rawEtag = typeof object.etag === "string" && object.etag
+      ? object.etag.replace(/^"+|"+$/g, "")
+      : typeof object.httpEtag === "string" && object.httpEtag
+        ? object.httpEtag.replace(/^W\//, "").replace(/^"+|"+$/g, "")
+        : null;
+    return { quotaKey, ym, exists: true, etag: rawEtag, images: parsed.images, bytes: parsed.bytes };
+  }
+
+  // Atomically reserve monthly image quota in R2 using conditional PUT (CAS) before any image PUT.
+  // Reservations are intentionally conservative and never decremented on downstream failure so
+  // uncertain GitHub outcomes can never cause undercounting.
+  async function reserveMonthlyImageQuota(images, ym, at) {
+    const batchImages = images.length;
+    const batchBytes = images.reduce((sum, image) => sum + image.bytes.byteLength, 0);
+    if (normalizedMonthlyImageCountLimit <= 0 || normalizedMonthlyImageBytesLimit <= 0) {
+      throw new RelayError("image_quota", 503, "quota_exceeded");
+    }
+    for (let attempt = 0; attempt < IMAGE_QUOTA_CAS_RETRIES; attempt++) {
+      const current = await readMonthlyImageQuota(ym);
+      if (current.images + batchImages > normalizedMonthlyImageCountLimit
+          || current.bytes + batchBytes > normalizedMonthlyImageBytesLimit) {
+        throw new RelayError("image_quota", 503, "quota_exceeded");
+      }
+      const nextRecord = JSON.stringify({
+        images: current.images + batchImages,
+        bytes: current.bytes + batchBytes,
+        updatedAt: new Date(at).toISOString(),
+      });
+      const onlyIf = current.exists
+        ? (current.etag ? { etagMatches: current.etag } : undefined)
+        : { etagDoesNotMatch: "*" };
+      let written;
+      try {
+        written = await imageStore.put(current.quotaKey, new TextEncoder().encode(nextRecord), {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+          ...(onlyIf ? { onlyIf } : {}),
+        });
+      } catch {
+        throw new RelayError("image_quota", 503, "storage");
+      }
+      // In R2, conditional PUT returns null when the precondition fails due to a concurrent update.
+      if (written !== null) {
+        return { quotaKey: current.quotaKey, ym, batchImages, batchBytes, at };
+      }
+    }
+    throw new RelayError("image_quota", 503, "contention");
+  }
+
   async function uploadImages(images, origin, at) {
     if (!images.length) return { keys: [], urls: [] };
     const d = new Date(at);
     const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+    await reserveMonthlyImageQuota(images, ym, at);
     const keys = [];
     const urls = [];
     try {
@@ -823,7 +1008,7 @@ export function createHandler({
         await imageStore.put(r2Key, image.bytes, {
           httpMetadata: {
             contentType: image.mime,
-            cacheControl: "public, max-age=31536000, immutable",
+            cacheControl: IMAGE_CACHE_CONTROL,
           },
         });
         keys.push(r2Key);
@@ -844,7 +1029,7 @@ export function createHandler({
     );
   }
 
-  async function serveImage(request, info, rawSuffix) {
+  async function serveImage(request, info, rawSuffix, context = {}) {
     const match = IMAGE_PATH_PATTERN.exec(rawSuffix);
     if (!match || match[0] !== rawSuffix) return error(404, "invalid");
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -852,9 +1037,58 @@ export function createHandler({
     }
     if (!imageStore || typeof imageStore.get !== "function") return error(404, "invalid");
     const key = await hashAddress(info);
-    const reservation = reserveImageRead(key, now());
+    const at = now();
+    const reservation = reserveImageRead(key, at);
     if (reservation.retry) return limited(reservation.retry);
+
     const r2Key = IMAGE_KEY_PREFIX + rawSuffix;
+    // 1) Bounded per-isolate memory cache (works even on *.workers.dev where caches.default may be a no-op).
+    if (mem404Has(r2Key, at)) return error(404, "invalid");
+    const memHit = memCacheGet(r2Key, at);
+    if (memHit) {
+      if (matchesETag(request.headers.get("if-none-match"), memHit.etag)) {
+        return new Response(null, { status: 304, headers: memHit.headers });
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers: memHit.headers });
+      }
+      return new Response(memHit.bytes, { status: 200, headers: memHit.headers });
+    }
+
+    // 2) Optional Cloudflare Edge Cache (best-effort; never breaks on exception).
+    const cacheKey = new Request(`https://image-cache.internal${IMAGE_ROUTE_PREFIX}${rawSuffix}`, { method: "GET" });
+    if (imageCache && typeof imageCache.match === "function") {
+      let cached = null;
+      try { cached = await imageCache.match(cacheKey); } catch { cached = null; }
+      if (cached) {
+        if (cached.status === 404) {
+          if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+          return error(404, "invalid");
+        }
+        if (cached.status === 200) {
+          const cachedHeaders = new Headers(cached.headers);
+          const cachedEtag = cachedHeaders.get("etag");
+          if (matchesETag(request.headers.get("if-none-match"), cachedEtag)) {
+            if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+            return new Response(null, { status: 304, headers: cachedHeaders });
+          }
+          if (request.method === "HEAD") {
+            if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+            return new Response(null, { status: 200, headers: cachedHeaders });
+          }
+          return new Response(cached.body, { status: 200, headers: cachedHeaders });
+        }
+      }
+    }
+
+    const originMinute = reserveImageOriginReadMinute("global", at);
+    if (originMinute.retry) return limited(originMinute.retry);
+    const originDay = reserveImageOriginReadDay("global", at);
+    if (originDay.retry) {
+      originMinute.release();
+      return limited(originDay.retry);
+    }
+
     const ext = match[3];
     let object;
     try {
@@ -863,11 +1097,20 @@ export function createHandler({
     } catch {
       throw new RelayError("image_read", 0, "storage");
     }
-    if (!object) return error(404, "invalid");
+    if (!object) {
+      mem404Put(r2Key, now());
+      if (imageCache && typeof imageCache.put === "function") {
+        scheduleBackground(context, imageCache.put(cacheKey, new Response(null, {
+          status: 404,
+          headers: { "Cache-Control": IMAGE_NOT_FOUND_CACHE_CONTROL },
+        })));
+      }
+      return error(404, "invalid");
+    }
     const etag = object.httpEtag || (typeof object.etag === "string" && object.etag ? `"${object.etag.replace(/^"+|"+$/g, "")}"` : null);
     const headers = {
       "Content-Type": EXT_TO_MIME[ext],
-      "Cache-Control": "public, max-age=31536000, immutable",
+      "Cache-Control": IMAGE_CACHE_CONTROL,
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; sandbox",
       ...(etag ? { ETag: etag } : {}),
@@ -881,9 +1124,20 @@ export function createHandler({
       if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
       return new Response(null, { status: 200, headers });
     }
-    const body = object.body !== undefined ? object.body : typeof object.arrayBuffer === "function" ? await object.arrayBuffer() : null;
+    let body = object.body !== undefined ? object.body : typeof object.arrayBuffer === "function" ? await object.arrayBuffer() : null;
     if (body === null) return error(404, "invalid");
-    return new Response(body, { status: 200, headers });
+    if (body instanceof Uint8Array && body.byteLength <= IMAGE_MEM_CACHE_MAX_ITEM_BYTES) {
+      memCachePut(r2Key, new Uint8Array(body), headers, etag, now());
+    } else if (Number.isSafeInteger(object.size) && object.size <= IMAGE_MEM_CACHE_MAX_ITEM_BYTES) {
+      const buf = new Uint8Array(await new Response(body).arrayBuffer());
+      memCachePut(r2Key, buf, headers, etag, now());
+      body = buf;
+    }
+    const response = new Response(body, { status: 200, headers });
+    if (imageCache && typeof imageCache.put === "function") {
+      scheduleBackground(context, imageCache.put(cacheKey, response.clone()));
+    }
+    return response;
   }
 
   async function supplement(payload, info, requestUrl) {
@@ -918,6 +1172,12 @@ export function createHandler({
       if (address.retry) return limited(address.retry);
       const global = reserveSupplementGlobal("global", now());
       if (global.retry) { address.release(); return limited(global.retry); }
+      const imageUpload = payload.images.length ? reserveImageUploadAddress(key, now()) : null;
+      if (imageUpload?.retry) {
+        address.release();
+        global.release();
+        return limited(imageUpload.retry);
+      }
       let uploadedKeys = [];
       try {
         const uploaded = payload.images.length
@@ -933,9 +1193,14 @@ export function createHandler({
       } catch (failure) {
         // Network/timeouts, 5xx and malformed successful responses may have created
         // a comment. Keep their reservations; a retry can discover the requestId.
-        if (failure instanceof RelayError && (failure.stage === "image_upload" || isDefiniteGithubRejection(failure))) {
+        if (failure instanceof RelayError && (
+          failure.stage === "image_quota"
+          || failure.stage === "image_upload"
+          || isDefiniteGithubRejection(failure)
+        )) {
           address.release();
           global.release();
+          imageUpload?.release();
           await deleteImages(uploadedKeys);
         }
         throw failure;
@@ -946,7 +1211,7 @@ export function createHandler({
     }
   }
 
-  return async (request, info) => {
+  return async (request, info, context = {}) => {
     let isDevicePack = false;
     let isImageRoute = false;
     try {
@@ -959,7 +1224,7 @@ export function createHandler({
       if (path.startsWith(IMAGE_ROUTE_PREFIX)) {
         isImageRoute = true;
         // pathname stays encoded: never decode or reinterpret the storage path.
-        return await serveImage(request, info, path.slice(IMAGE_ROUTE_PREFIX.length));
+        return await serveImage(request, info, path.slice(IMAGE_ROUTE_PREFIX.length), context);
       }
       if (path === "/health") {
         return request.method === "GET" ? json(200, { ok: true }) : error(405, "invalid", { Allow: "GET" });
@@ -982,7 +1247,7 @@ export function createHandler({
         return await replies(payload, info);
       }
       if (disabled || typeof token !== "string" || !token) return error(503, "disabled");
-      if (payload.images.length && (!imageStore || typeof imageStore.put !== "function")) {
+      if (payload.images.length && (imagesDisabled || !imageStore || typeof imageStore.put !== "function")) {
         return error(503, "images_unavailable");
       }
       const paused = pauseSeconds();
@@ -995,6 +1260,12 @@ export function createHandler({
       const at = now();
       const { entry, retry } = reserve(key, at);
       if (!entry) return limited(retry);
+      const imageUpload = payload.images.length ? reserveImageUploadAddress(key, at) : null;
+      if (imageUpload?.retry) {
+        entry.pending--;
+        if (!entry.pending && !entry.successes.length) addresses.delete(key);
+        return limited(imageUpload.retry);
+      }
       let uploadedKeys = [];
       try {
         // Both searches must succeed; an upstream error must never open the gate.
@@ -1004,8 +1275,14 @@ export function createHandler({
         // Prefer the hour search when both fail, regardless of completion order.
         const failed = counts.find((count) => count.status === "rejected");
         if (failed) throw failed.reason;
-        if (counts[0].value >= 20) return limited(3600);
-        if (counts[1].value >= 200) return limited(86400);
+        if (counts[0].value >= 20) {
+          imageUpload?.release();
+          return limited(3600);
+        }
+        if (counts[1].value >= 200) {
+          imageUpload?.release();
+          return limited(86400);
+        }
 
         const uploaded = payload.images.length
           ? await uploadImages(payload.images, publicImageOrigin(), at)
@@ -1023,6 +1300,13 @@ export function createHandler({
         return json(201, { number: issue.number, url: `https://github.com/${repo}/issues/${issue.number}`,
           ...(payload.schema === 2 ? { replyAccess: true } : {}) });
       } catch (failure) {
+        if (failure instanceof RelayError && (
+          failure.stage === "image_quota"
+          || failure.stage === "image_upload"
+          || isDefiniteGithubRejection(failure)
+        )) {
+          imageUpload?.release();
+        }
         if (isDefiniteGithubRejection(failure)) {
           await deleteImages(uploadedKeys);
         }
@@ -1033,6 +1317,9 @@ export function createHandler({
       }
     } catch (failure) {
       logFailure(failure);
+      if (failure instanceof RelayError && failure.stage === "image_quota") {
+        return error(503, "images_unavailable");
+      }
       let paused = 0;
       try { if (!isDevicePack && !isImageRoute) paused = pauseSeconds(); } catch { /* Keep unexpected failures sanitized. */ }
       if (paused) return error(503, "unavailable", { "Retry-After": String(paused) });

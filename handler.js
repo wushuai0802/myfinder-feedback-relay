@@ -1255,6 +1255,7 @@ export function createHandler({
         let rawFeishu = null;
         const contentType = (request.headers.get("content-type") || "").toLowerCase();
         if (contentType.includes("multipart/form-data")) {
+          const cloned = request.clone();
           try {
             const fd = await request.formData();
             rawFeishu = {};
@@ -1262,7 +1263,30 @@ export function createHandler({
               if (typeof v === "string") rawFeishu[k] = v;
             }
           } catch {
-            return error(400, "invalid");
+            try {
+              const rawMp = await cloned.text();
+              if (rawMp.length > MAX_BODY_BYTES * 2) return error(413, "too_large");
+              const rawCt = request.headers.get("content-type") || "";
+              const bMatch = /boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(rawCt);
+              if (!bMatch) return error(400, "invalid");
+              const delim = `--${bMatch[1] || bMatch[2]}`;
+              const parts = rawMp.split(delim);
+              rawFeishu = {};
+              for (let i = 1; i < parts.length; i++) {
+                let part = parts[i];
+                if (part.startsWith("--")) break;
+                part = part.replace(/^\r?\n/, "");
+                const sepIdx = part.search(/\r?\n\r?\n/);
+                if (sepIdx < 0) continue;
+                const hdrBlock = part.slice(0, sepIdx);
+                const sepLen = part.slice(sepIdx).startsWith("\r\n\r\n") ? 4 : 2;
+                const valBlock = part.slice(sepIdx + sepLen).replace(/\r?\n$/, "");
+                const nameMatch = /content-disposition:[^\r\n]*?\bname\s*=\s*(?:"([^"]+)"|([^;\r\n\s]+))/i.exec(hdrBlock);
+                if (nameMatch) rawFeishu[nameMatch[1] || nameMatch[2]] = valBlock;
+              }
+            } catch {
+              return error(400, "invalid");
+            }
           }
         } else {
           let rawText = "";

@@ -1253,15 +1253,26 @@ export function createHandler({
         const pausedNow = pauseSeconds();
         if (pausedNow) return error(503, "unavailable", { "Retry-After": String(pausedNow) });
         let rawFeishu = null;
-        let rawText = "";
-        try {
-          rawText = await request.text();
-          if (rawText.length > MAX_BODY_BYTES * 2) return error(413, "too_large");
-        } catch {
-          return error(400, "invalid");
-        }
         const contentType = (request.headers.get("content-type") || "").toLowerCase();
-        if (contentType.includes("application/x-www-form-urlencoded")) {
+        if (contentType.includes("multipart/form-data")) {
+          try {
+            const fd = await request.formData();
+            rawFeishu = {};
+            for (const [k, v] of fd.entries()) {
+              if (typeof v === "string") rawFeishu[k] = v;
+            }
+          } catch {
+            return error(400, "invalid");
+          }
+        } else {
+          let rawText = "";
+          try {
+            rawText = await request.text();
+            if (rawText.length > MAX_BODY_BYTES * 2) return error(413, "too_large");
+          } catch {
+            return error(400, "invalid");
+          }
+          if (contentType.includes("application/x-www-form-urlencoded")) {
           const params = new URLSearchParams(rawText);
           rawFeishu = Object.fromEntries(params.entries());
         } else {
@@ -1298,6 +1309,7 @@ export function createHandler({
               return error(400, "invalid");
             }
           }
+        }
         }
         if (!rawFeishu || typeof rawFeishu !== "object") return error(400, "invalid");
         if (rawFeishu && typeof rawFeishu.challenge === "string" && rawFeishu.type === "url_verification") {

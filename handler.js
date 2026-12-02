@@ -518,6 +518,12 @@ export function createHandler({
   maintainerId = 50058348,
   triageBotId = 41898282,
   replyReadBudget = 1200,
+  addressCreateLimit = 3,
+  globalHourLimit = 20,
+  globalDayLimit = 200,
+  replyReadAddressLimit = 30,
+  imageUploadAddressLimit = 6,
+  feishuWebhookSecret = null,
   imageStore = null,
   imageBaseUrl = null,
   imagesDisabled = false,
@@ -528,6 +534,12 @@ export function createHandler({
   imageOriginReadsPerDay = DEFAULT_IMAGE_ORIGIN_READS_PER_DAY,
 } = {}) {
   if (typeof token === "string") token = token.trim();
+  if (typeof feishuWebhookSecret === "string") feishuWebhookSecret = feishuWebhookSecret.trim();
+  const normalizedAddressCreateLimit = normalizeNonNegativeLimit(addressCreateLimit, 3);
+  const normalizedGlobalHourLimit = normalizeNonNegativeLimit(globalHourLimit, 20);
+  const normalizedGlobalDayLimit = normalizeNonNegativeLimit(globalDayLimit, 200);
+  const normalizedReplyReadAddressLimit = normalizeNonNegativeLimit(replyReadAddressLimit, 30);
+  const normalizedImageUploadAddressLimit = normalizeNonNegativeLimit(imageUploadAddressLimit, 6);
   const normalizedMonthlyImageCountLimit = normalizeNonNegativeLimit(monthlyImageCountLimit, DEFAULT_MONTHLY_IMAGE_COUNT_LIMIT);
   const normalizedMonthlyImageBytesLimit = normalizeNonNegativeLimit(monthlyImageBytesLimit, DEFAULT_MONTHLY_IMAGE_BYTES_LIMIT);
   const normalizedOriginReadsPerMin = normalizeNonNegativeLimit(imageOriginReadsPerMin, DEFAULT_IMAGE_ORIGIN_READS_PER_MIN);
@@ -538,13 +550,14 @@ export function createHandler({
   let imageMemCacheBytes = 0;
   const imageMem404 = new Map();
   const supplementLocks = new Map();
-  const reserveRead = slidingQuota(30, HOUR);
+  const feishuRecordSeen = new Set();
+  const reserveRead = slidingQuota(normalizedReplyReadAddressLimit, HOUR);
   const reserveReplyUpstream = slidingQuota(replyReadBudget, HOUR);
   const reserveSupplementAttempt = slidingQuota(30, HOUR);
   const reserveSupplementAddress = slidingQuota(10, DAY);
-  const reserveSupplementGlobal = slidingQuota(20, HOUR);
+  const reserveSupplementGlobal = slidingQuota(Math.max(20, normalizedGlobalHourLimit), HOUR);
   const reserveImageRead = slidingQuota(30, MINUTE);
-  const reserveImageUploadAddress = slidingQuota(6, HOUR);
+  const reserveImageUploadAddress = slidingQuota(normalizedImageUploadAddressLimit, HOUR);
   const reserveImageOriginReadMinute = slidingQuota(normalizedOriginReadsPerMin, MINUTE);
   const reserveImageOriginReadDay = slidingQuota(normalizedOriginReadsPerDay, DAY);
   let pausedUntil = 0;
@@ -563,7 +576,7 @@ export function createHandler({
       entry = { successes: [], pending: 0 };
       addresses.set(key, entry);
     }
-    if (entry.successes.length + entry.pending >= 3) {
+    if (normalizedAddressCreateLimit <= 0 || entry.successes.length + entry.pending >= normalizedAddressCreateLimit) {
       return { retry: entry.successes.length
         ? Math.max(1, Math.ceil((entry.successes[0] + HOUR - at) / 1000)) : 60 };
     }
@@ -1229,6 +1242,74 @@ export function createHandler({
       if (path === "/health") {
         return request.method === "GET" ? json(200, { ok: true }) : error(405, "invalid", { Allow: "GET" });
       }
+      if (path === "/feishu/webhook") {
+        if (request.method !== "POST") return error(405, "invalid", { Allow: "POST" });
+        if (!feishuWebhookSecret || feishuWebhookSecret.length < 16) return error(404, "invalid");
+        const providedSecret = (request.headers.get("x-feishu-relay-secret") || "").trim();
+        if (!providedSecret || !await equalHash(providedSecret, feishuWebhookSecret)) {
+          return error(403, "denied");
+        }
+        if (disabled || typeof token !== "string" || !token) return error(503, "disabled");
+        const pausedNow = pauseSeconds();
+        if (pausedNow) return error(503, "unavailable", { "Retry-After": String(pausedNow) });
+        let rawFeishu;
+        try {
+          const text = await request.text();
+          if (text.length > MAX_BODY_BYTES * 2) return error(413, "too_large");
+          rawFeishu = JSON.parse(text);
+        } catch {
+          return error(400, "invalid");
+        }
+        if (rawFeishu && typeof rawFeishu.challenge === "string" && rawFeishu.type === "url_verification") {
+          return json(200, { challenge: rawFeishu.challenge });
+        }
+        const recordId = typeof rawFeishu?.recordId === "string" ? rawFeishu.recordId.trim().slice(0, 64) : "";
+        if (recordId && !/^[A-Za-z0-9_-]{4,64}$/.test(recordId)) return error(400, "invalid");
+        if (recordId && feishuRecordSeen.has(recordId)) {
+          return json(200, { duplicate: true, recordId });
+        }
+        const labelMap = { "设备不识别": "device", "电量或 DPI 不对": "battery", "界面或操作": "ui", "其他": "other" };
+        let cat = typeof rawFeishu?.category === "string" ? rawFeishu.category.trim() : "device";
+        cat = Object.hasOwn(CATEGORIES, cat) ? cat : (labelMap[cat] || "device");
+        let desc = typeof rawFeishu?.description === "string" ? cleanText(rawFeishu.description).trim() : "";
+        let diag = typeof rawFeishu?.diagnostics === "string" && rawFeishu.diagnostics.trim() ? cleanText(rawFeishu.diagnostics).trim() : null;
+        let ver = typeof rawFeishu?.appVersion === "string" ? rawFeishu.appVersion.trim() : "";
+        // Auto-split if user pasted the entire client clipboard report into description or diagnostics
+        const combined = desc + (diag ? "\n\n" + diag : "");
+        const diagMarker = /(?:^|\n)(MyFinder Device Battery (\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)[\s\S]*)$/.exec(combined);
+        if (diagMarker) {
+          if (!ver) ver = diagMarker[2];
+          diag = diagMarker[1].trim();
+          const before = combined.slice(0, diagMarker.index).trim();
+          const parsedBody = before.replace(/^类型：[^\n]+\n+/, "").replace(/^描述：\n*/, "").trim();
+          if (parsedBody.length >= 5) desc = parsedBody;
+        }
+        if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(ver) || ver.length > 32) ver = "1.4.2";
+        if (characters(desc).length < 5) return error(400, "invalid");
+        desc = characters(desc).slice(0, 2000).join("");
+        if (diag !== null) diag = characters(diag).slice(0, 20000).join("");
+
+        const atNow = now();
+        const counts = await Promise.allSettled([
+          searchCount("search_hour", atNow - HOUR), searchCount("search_day", atNow - DAY),
+        ]);
+        const failedSearch = counts.find((c) => c.status === "rejected");
+        if (failedSearch) throw failedSearch.reason;
+        if (counts[0].value >= normalizedGlobalHourLimit) return limited(3600);
+        if (counts[1].value >= normalizedGlobalDayLimit) return limited(86400);
+
+        const content = issueContent({ category: cat, description: desc, diagnostics: diag, appVersion: ver }, []);
+        if (recordId) content.body += `\n\n<!-- myfinder-feishu:v1 record=${recordId} -->`;
+        const { data: createdIssue, status: cStatus } = await githubJson("create", `https://api.github.com/repos/${repo}/issues`, "POST", content);
+        if (!Number.isSafeInteger(createdIssue?.number) || createdIssue.number < 1) {
+          throw new RelayError("create", cStatus, "bad_body");
+        }
+        if (recordId) {
+          feishuRecordSeen.add(recordId);
+          if (feishuRecordSeen.size > 2000) feishuRecordSeen.delete(feishuRecordSeen.values().next().value);
+        }
+        return json(201, { number: createdIssue.number, url: `https://github.com/${repo}/issues/${createdIssue.number}` });
+      }
       const allowedPostRoutes = [
         "/feedback",
         "/feedback/with-images",
@@ -1275,11 +1356,11 @@ export function createHandler({
         // Prefer the hour search when both fail, regardless of completion order.
         const failed = counts.find((count) => count.status === "rejected");
         if (failed) throw failed.reason;
-        if (counts[0].value >= 20) {
+        if (counts[0].value >= normalizedGlobalHourLimit) {
           imageUpload?.release();
           return limited(3600);
         }
-        if (counts[1].value >= 200) {
+        if (counts[1].value >= normalizedGlobalDayLimit) {
           imageUpload?.release();
           return limited(86400);
         }

@@ -1,5 +1,4 @@
 // Cloudflare Workers entry for the MyFinder feedback relay.
-// The request handling itself is unchanged: handler.js from wushuai0802/myfinder-feedback-relay.
 import { createHandler } from "./handler.js";
 
 let handler = null;
@@ -18,10 +17,16 @@ function parseEnvNonNegativeInt(raw) {
 export default {
   async fetch(request, env, ctx) {
     const token = typeof env.FEEDBACK_GITHUB_TOKEN === "string" ? env.FEEDBACK_GITHUB_TOKEN.trim() : undefined;
+    const feishuWebhookSecret = typeof env.FEISHU_WEBHOOK_SECRET === "string" ? env.FEISHU_WEBHOOK_SECRET.trim() : undefined;
     const imageStore = env.FEEDBACK_IMAGES || null;
     const imageBaseUrl = typeof env.FEEDBACK_PUBLIC_ORIGIN === "string" && env.FEEDBACK_PUBLIC_ORIGIN.trim()
       ? env.FEEDBACK_PUBLIC_ORIGIN.trim() : undefined;
     const imagesDisabled = env.FEEDBACK_IMAGES_DISABLED === "1";
+    const addressCreateLimit = parseEnvNonNegativeInt(env.FEEDBACK_ADDRESS_HOUR_LIMIT);
+    const globalHourLimit = parseEnvNonNegativeInt(env.FEEDBACK_GLOBAL_HOUR_LIMIT);
+    const globalDayLimit = parseEnvNonNegativeInt(env.FEEDBACK_GLOBAL_DAY_LIMIT);
+    const replyReadAddressLimit = parseEnvNonNegativeInt(env.FEEDBACK_REPLY_READ_HOUR_LIMIT);
+    const imageUploadAddressLimit = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_UPLOAD_HOUR_LIMIT);
     const monthlyImageCountLimit = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_MONTHLY_MAX_COUNT);
     const monthlyImageBytesLimit = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_MONTHLY_MAX_BYTES);
     const imageOriginReadsPerMin = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_ORIGIN_READS_PER_MIN);
@@ -30,27 +35,38 @@ export default {
       ? globalThis.caches.default : null;
     const key = [
       token ? "t" : "-",
+      feishuWebhookSecret ? "fs" : "-",
       env.FEEDBACK_REPO || "",
       env.FEEDBACK_DISABLED || "",
       imageStore ? "r2" : "-",
       imageBaseUrl || "",
       imagesDisabled ? "1" : "0",
+      addressCreateLimit ?? "",
+      globalHourLimit ?? "",
+      globalDayLimit ?? "",
+      replyReadAddressLimit ?? "",
+      imageUploadAddressLimit ?? "",
       monthlyImageCountLimit ?? "",
       monthlyImageBytesLimit ?? "",
       imageOriginReadsPerMin ?? "",
       imageOriginReadsPerDay ?? "",
       imageCache ? "c" : "-",
     ].join("|");
-    // Cloudflare can keep this module alive when only the bindings change.
     if (!handler || key !== configKey || token !== handlerToken || imageStore !== handlerImageStore) {
       handler = createHandler({
         token,
         repo: env.FEEDBACK_REPO || undefined,
         disabled: env.FEEDBACK_DISABLED === "1",
+        feishuWebhookSecret,
         imageStore,
         imageBaseUrl,
         imagesDisabled,
         imageCache,
+        ...(addressCreateLimit === undefined ? {} : { addressCreateLimit }),
+        ...(globalHourLimit === undefined ? {} : { globalHourLimit }),
+        ...(globalDayLimit === undefined ? {} : { globalDayLimit }),
+        ...(replyReadAddressLimit === undefined ? {} : { replyReadAddressLimit }),
+        ...(imageUploadAddressLimit === undefined ? {} : { imageUploadAddressLimit }),
         ...(monthlyImageCountLimit === undefined ? {} : { monthlyImageCountLimit }),
         ...(monthlyImageBytesLimit === undefined ? {} : { monthlyImageBytesLimit }),
         ...(imageOriginReadsPerMin === undefined ? {} : { imageOriginReadsPerMin }),

@@ -1,0 +1,610 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MyFinder Device Battery · 官方问题反馈与进度查询</title>
+  <style>
+    :root {
+      --bg: #0f141d;
+      --card: #182130;
+      --card-2: #1e293b;
+      --border: rgba(148, 163, 184, 0.22);
+      --fg: #f8fafc;
+      --muted: #94a3b8;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --ok: #10b981;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      line-height: 1.55;
+      padding: 24px 14px 56px;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    .hdr {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 12px; margin-bottom: 18px;
+    }
+    .brand { font-size: 21px; font-weight: 700; letter-spacing: -0.01em; }
+    .badge {
+      padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600;
+      background: rgba(37, 99, 235, 0.22); border: 1px solid rgba(96, 165, 250, 0.42); color: #93c5fd;
+    }
+    .tabs {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+      background: var(--card); padding: 6px; border-radius: 14px; border: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      padding: 11px 14px; border-radius: 10px; border: 0; cursor: pointer;
+      background: transparent; color: var(--muted); font-size: 15px; font-weight: 600;
+    }
+    .tab-btn.active { background: var(--primary); color: #fff; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; margin-bottom: 16px;
+    }
+    .paste-banner {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+      background: rgba(37, 99, 235, 0.14); border: 1px dashed rgba(96, 165, 250, 0.55);
+      padding: 14px 16px; border-radius: 12px; margin-bottom: 18px;
+    }
+    .paste-banner p { font-size: 14px; color: #dbeafe; flex: 1; min-width: 210px; }
+    .btn {
+      padding: 10px 18px; border-radius: 10px; border: 1px solid transparent;
+      font-size: 14px; font-weight: 600; cursor: pointer; color: #fff; background: var(--primary);
+    }
+    .btn:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-sec {
+      background: var(--card-2); border-color: var(--border); color: var(--fg);
+    }
+    .btn-sec:hover:not(:disabled) { background: #283548; }
+    .field { margin-bottom: 16px; }
+    .field label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 7px; color: #e2e8f0; }
+    .cats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+    .cat-opt {
+      padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--card-2); color: #cbd5e1; font-size: 14px; font-weight: 600;
+      cursor: pointer; text-align: center;
+    }
+    .cat-opt.on { border-color: #60a5fa; background: rgba(37, 99, 235, 0.28); color: #fff; }
+    input[type="text"], textarea {
+      width: 100%; background: #0d131d; color: var(--fg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 11px 13px; font-size: 14px; font-family: inherit;
+    }
+    textarea { min-height: 118px; resize: vertical; }
+    .hint { font-size: 12.5px; color: var(--muted); margin-top: 5px; display: flex; justify-content: space-between; }
+    .img-grid { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+    .img-item {
+      position: relative; width: 92px; height: 92px; border-radius: 10px; overflow: hidden;
+      border: 1px solid var(--border); background: #0d131d;
+    }
+    .img-item img { width: 100%; height: 100%; object-fit: cover; }
+    .img-del {
+      position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; border-radius: 50%;
+      border: 0; background: rgba(15, 23, 42, 0.85); color: #fff; cursor: pointer; font-size: 13px;
+    }
+    .notice {
+      padding: 12px 15px; border-radius: 10px; font-size: 14px; margin-top: 14px; display: none;
+    }
+    .notice.ok { display: block; background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(52, 211, 153, 0.45); color: #a7f3d0; }
+    .notice.err { display: block; background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(248, 113, 113, 0.45); color: #fecaca; }
+    .reply-box {
+      border-top: 1px solid var(--border); padding-top: 14px; margin-top: 14px;
+    }
+    .comment {
+      background: #0d131d; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; margin-bottom: 10px; white-space: pre-wrap; font-size: 14px;
+    }
+    .comment-meta { font-size: 12px; color: #93c5fd; font-weight: 600; margin-bottom: 5px; }
+    .saved-list { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .saved-pill {
+      padding: 6px 12px; border-radius: 999px; background: var(--card-2);
+      border: 1px solid var(--border); color: #e2e8f0; font-size: 13px; cursor: pointer;
+    }
+    .saved-pill.active { border-color: #60a5fa; background: rgba(37, 99, 235, 0.26); }
+    details summary { cursor: pointer; font-size: 13.5px; color: #93c5fd; font-weight: 600; margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <div class="brand">MyFinder Device Battery · 反馈中心</div>
+      <span class="badge">免 GitHub 账号 · 大陆直连 · 自动分诊</span>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" id="tab-submit" type="button">提交问题 / 新设备适配</button>
+      <button class="tab-btn" id="tab-replies" type="button">查看我的反馈与官方回复</button>
+    </div>
+
+    <!-- Panel 1: Submit -->
+    <div id="panel-submit" class="card">
+      <div class="paste-banner">
+        <p>若已在软件反馈窗点了<b>「复制报告」</b>，点右侧按钮即可自动填入型号诊断与描述：</p>
+        <button class="btn" id="btn-paste-report" type="button">一键读取剪贴板报告</button>
+      </div>
+
+      <div class="field">
+        <label>1. 问题类型</label>
+        <div class="cats" id="cat-group">
+          <button type="button" class="cat-opt on" data-cat="device">设备不识别</button>
+          <button type="button" class="cat-opt" data-cat="battery">电量或 DPI 不对</button>
+          <button type="button" class="cat-opt" data-cat="ui">界面或操作</button>
+          <button type="button" class="cat-opt" data-cat="other">其他</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="inp-ver">2. 软件版本号</label>
+        <input type="text" id="inp-ver" value="1.4.2" maxlength="32" placeholder="例如 1.4.2 或 1.4.2-beta.6" />
+      </div>
+
+      <div class="field">
+        <label for="inp-desc">3. 具体问题与设备型号描述（必填，支持直接 Ctrl+V 粘贴截图或报告）</label>
+        <textarea id="inp-desc" maxlength="25000" placeholder="请写明外设品牌型号、连接方式（2.4G接收器 / 蓝牙 / 有线）以及具体现象；如果直接在此粘贴软件复制的整段报告，系统会自动识别并拆分诊断信息。"></textarea>
+        <div class="hint">
+          <span>请勿填写密码、手机号等个人隐私；提交内容将自动生成公开工单供分诊。</span>
+          <span id="desc-count">0 / 2000</span>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>4. 附带截图（可选，最多 3 张，可直接按 Ctrl+V 粘贴截图）</label>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <label class="btn btn-sec" style="display:inline-block;margin:0;">
+            选择图片
+            <input type="file" id="inp-files" accept="image/png,image/jpeg,image/webp" multiple style="display:none;" />
+          </label>
+          <span style="font-size:12.5px;color:var(--muted);">自动本地剥离 EXIF 并压缩，单张 ≤ 500KB</span>
+        </div>
+        <div class="img-grid" id="img-grid"></div>
+      </div>
+
+      <details class="field" id="diag-details">
+        <summary>附带硬件诊断信息（点击展开查看或手动粘贴）</summary>
+        <textarea id="inp-diag" maxlength="20000" placeholder="可在软件「控制中心 → 诊断与反馈 → 反馈 → 查看诊断信息」复制粘贴到这里，帮助自动识别 VID:PID。"></textarea>
+      </details>
+
+      <button class="btn" id="btn-submit" type="button" style="width:100%;padding:13px;font-size:16px;">立即提交反馈</button>
+      <div class="notice" id="submit-notice"></div>
+    </div>
+
+    <!-- Panel 2: Check Replies & Supplement -->
+    <div id="panel-replies" class="card" style="display:none;">
+      <div class="field">
+        <label>本机已提交的反馈记录</label>
+        <div class="saved-list" id="saved-list"></div>
+        <div style="display:flex;gap:8px;">
+          <input type="text" id="inp-issue-num" placeholder="输入反馈单号（如 1366）查询公开进展" style="flex:1;" />
+          <button class="btn btn-sec" id="btn-query-num" type="button">查询回复</button>
+        </div>
+      </div>
+
+      <div class="notice" id="reply-notice"></div>
+
+      <div class="reply-box" id="reply-result" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <strong id="reply-title" style="font-size:16px;">反馈 #--</strong>
+          <span id="reply-state" class="badge"></span>
+        </div>
+        <div id="comments-box"></div>
+
+        <div id="supp-form" style="margin-top:16px;display:none;">
+          <label style="display:block;font-size:14px;font-weight:600;margin-bottom:6px;">追加补充说明（凭本机保存密钥免登录补充）</label>
+          <textarea id="inp-supp" maxlength="2000" placeholder="补充测试结果、官方驱动电量对比或新现象（至少 5 个字）…" style="min-height:88px;margin-bottom:10px;"></textarea>
+          <button class="btn" id="btn-supp" type="button">发送补充</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+      var STORAGE_KEY = "myfinder_web_feedback_v1";
+      var LABEL_TO_CAT = { "设备不识别": "device", "电量或 DPI 不对": "battery", "界面或操作": "ui", "其他": "other" };
+      var selectedCat = "device";
+      var attachedImages = []; // { mime, data, previewUrl }
+      var currentRecord = null; // { number, replyKey }
+
+      function $(id) { return document.getElementById(id); }
+
+      function loadRecords() {
+        try {
+          var raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+          return Array.isArray(raw) ? raw : [];
+        } catch (e) { return []; }
+      }
+      function saveRecord(rec) {
+        var list = loadRecords().filter(function (x) { return x && x.number !== rec.number; });
+        list.unshift(rec);
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(list.slice(0, 30))); } catch (e) {}
+      }
+
+      function genReplyKey() {
+        var bytes = new Uint8Array(32);
+        crypto.getRandomValues(bytes);
+        var bin = "";
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      }
+      function genUuidV4() {
+        if (crypto.randomUUID) return crypto.randomUUID().toLowerCase();
+        var b = new Uint8Array(16);
+        crypto.getRandomValues(b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        var h = Array.from(b, function (x) { return x.toString(16).padStart(2, "0"); }).join("");
+        return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+      }
+
+      function setCat(cat) {
+        selectedCat = cat;
+        var btns = $("cat-group").querySelectorAll(".cat-opt");
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].classList.toggle("on", btns[i].getAttribute("data-cat") === cat);
+        }
+      }
+
+      $("cat-group").addEventListener("click", function (e) {
+        var btn = e.target.closest(".cat-opt");
+        if (btn) setCat(btn.getAttribute("data-cat"));
+      });
+
+      function showTab(which) {
+        var isSub = which === "submit";
+        $("tab-submit").classList.toggle("active", isSub);
+        $("tab-replies").classList.toggle("active", !isSub);
+        $("panel-submit").style.display = isSub ? "block" : "none";
+        $("panel-replies").style.display = isSub ? "none" : "block";
+        if (!isSub) renderSavedList();
+      }
+      $("tab-submit").onclick = function () { showTab("submit"); };
+      $("tab-replies").onclick = function () { showTab("replies"); };
+
+      function trySplitReportText(raw) {
+        if (!raw || typeof raw !== "string") return false;
+        var text = raw.replace(/\r\n/g, "\n").trim();
+        var mDiag = /(?:^|\n)(MyFinder Device Battery (\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)[\s\S]*)$/.exec(text);
+        if (!mDiag) return false;
+        $("inp-ver").value = mDiag[2];
+        $("inp-diag").value = mDiag[1].trim().slice(0, 20000);
+        $("diag-details").open = true;
+        var head = text.slice(0, mDiag.index).trim();
+        var mCat = /^类型：([^\n]+)\n*/.exec(head);
+        if (mCat && LABEL_TO_CAT[mCat[1].trim()]) {
+          setCat(LABEL_TO_CAT[mCat[1].trim()]);
+          head = head.slice(mCat[0].length);
+        }
+        head = head.replace(/^描述：\n*/, "").trim();
+        if (head) $("inp-desc").value = head.slice(0, 2000);
+        updateCount();
+        return true;
+      }
+
+      function updateCount() {
+        var len = Array.from($("inp-desc").value.trim()).length;
+        $("desc-count").textContent = len + " / 2000";
+      }
+      $("inp-desc").addEventListener("input", function () {
+        if ($("inp-desc").value.indexOf("MyFinder Device Battery ") !== -1) {
+          trySplitReportText($("inp-desc").value);
+        }
+        updateCount();
+      });
+
+      $("btn-paste-report").onclick = async function () {
+        try {
+          var clip = await navigator.clipboard.readText();
+          if (!clip || !clip.trim()) {
+            setNotice("submit-notice", "err", "剪贴板为空，请先在软件反馈窗口点击「复制报告」，或直接在下方输入框按 Ctrl+V 粘贴。");
+            return;
+          }
+          if (trySplitReportText(clip)) {
+            setNotice("submit-notice", "ok", "已自动识别并填入问题类型、软件版本、描述与硬件诊断信息！");
+          } else {
+            $("inp-desc").value = clip.trim().slice(0, 2000);
+            updateCount();
+            setNotice("submit-notice", "ok", "已粘贴剪贴板文字，请核对补充后点击提交。");
+          }
+        } catch (err) {
+          $("inp-desc").focus();
+          setNotice("submit-notice", "err", "浏览器未授予剪贴板直接读取权限，请直接在「具体问题」输入框内按 Ctrl+V 粘贴（系统同样会自动拆分诊断信息）。");
+        }
+      };
+
+      function setNotice(id, kind, msg) {
+        var el = $(id);
+        el.className = "notice " + kind;
+        el.textContent = msg;
+      }
+
+      async function compressImageFile(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () {
+            URL.revokeObjectURL(url);
+            var maxSide = 1600;
+            var w = img.naturalWidth || img.width;
+            var h = img.naturalHeight || img.height;
+            if (w > maxSide || h > maxSide) {
+              var r = Math.min(maxSide / w, maxSide / h);
+              w = Math.max(16, Math.round(w * r));
+              h = Math.max(16, Math.round(h * r));
+            }
+            var canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            var ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#111827";
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            var qualities = [0.84, 0.7, 0.55];
+            for (var i = 0; i < qualities.length; i++) {
+              var dataUrl = canvas.toDataURL("image/jpeg", qualities[i]);
+              var base64 = dataUrl.split(",")[1] || "";
+              var byteEst = Math.floor(base64.length * 0.75);
+              if (byteEst <= 490000) {
+                resolve({ mime: "image/jpeg", data: base64, previewUrl: dataUrl });
+                return;
+              }
+            }
+            reject(new Error("图片过大，请裁剪后重试"));
+          };
+          img.onerror = function () {
+            URL.revokeObjectURL(url);
+            reject(new Error("无法解析所选图片"));
+          };
+          img.src = url;
+        });
+      }
+
+      function renderImages() {
+        var box = $("img-grid");
+        box.innerHTML = "";
+        attachedImages.forEach(function (it, idx) {
+          var div = document.createElement("div");
+          div.className = "img-item";
+          var im = document.createElement("img");
+          im.src = it.previewUrl;
+          var del = document.createElement("button");
+          del.className = "img-del";
+          del.type = "button";
+          del.textContent = "×";
+          del.onclick = function () { attachedImages.splice(idx, 1); renderImages(); };
+          div.appendChild(im);
+          div.appendChild(del);
+          box.appendChild(div);
+        });
+      }
+
+      async function handleFiles(fileList) {
+        for (var i = 0; i < fileList.length; i++) {
+          if (attachedImages.length >= 3) break;
+          var f = fileList[i];
+          if (!f || !/^image\/(png|jpeg|webp)$/i.test(f.type)) continue;
+          try {
+            attachedImages.push(await compressImageFile(f));
+          } catch (err) {
+            setNotice("submit-notice", "err", err.message || "图片处理失败");
+          }
+        }
+        renderImages();
+      }
+
+      $("inp-files").addEventListener("change", function (e) {
+        if (e.target.files) handleFiles(e.target.files);
+        e.target.value = "";
+      });
+
+      document.addEventListener("paste", function (e) {
+        if ($("panel-submit").style.display === "none") return;
+        var items = e.clipboardData && e.clipboardData.items;
+        if (!items) return;
+        var imgFiles = [];
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].kind === "file" && /^image\//i.test(items[i].type)) {
+            imgFiles.push(items[i].getAsFile());
+          }
+        }
+        if (imgFiles.length > 0) {
+          e.preventDefault();
+          handleFiles(imgFiles);
+        }
+      });
+
+      $("btn-submit").onclick = async function () {
+        var desc = $("inp-desc").value.trim();
+        var descLen = Array.from(desc).length;
+        if (descLen < 5 || descLen > 2000) {
+          setNotice("submit-notice", "err", "问题描述需在 5–2000 字之间（当前 " + descLen + " 字）。");
+          return;
+        }
+        var ver = $("inp-ver").value.trim() || "1.4.2";
+        if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(ver)) {
+          ver = "1.4.2";
+          $("inp-ver").value = ver;
+        }
+        var diagRaw = $("inp-diag").value.trim();
+        var diag = diagRaw ? Array.from(diagRaw).slice(0, 20000).join("") : null;
+        var replyKey = genReplyKey();
+        var payload = {
+          schema: 2,
+          category: selectedCat,
+          description: desc,
+          diagnostics: diag,
+          appVersion: ver,
+          replyKey: replyKey
+        };
+        var endpoint = "/feedback";
+        if (attachedImages.length > 0) {
+          endpoint = "/feedback/with-images";
+          payload.images = attachedImages.map(function (x) { return { mime: x.mime, data: x.data }; });
+        }
+        $("btn-submit").disabled = true;
+        setNotice("submit-notice", "ok", "正在加密上传并创建工单，请稍候…");
+        try {
+          var res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          var data = {};
+          try { data = await res.json(); } catch (e) {}
+          if (res.status === 201 && data.number) {
+            saveRecord({
+              number: data.number,
+              replyKey: data.replyAccess ? replyKey : null,
+              summary: desc.slice(0, 24),
+              createdAt: new Date().toISOString()
+            });
+            $("inp-desc").value = "";
+            attachedImages = [];
+            renderImages();
+            updateCount();
+            setNotice("submit-notice", "ok", "提交成功！你的反馈编号为 #" + data.number + "（已保存在本浏览器，几秒后可在「查看我的反馈」标签页查看自动分诊引导与作者回复）。");
+          } else if (res.status === 429) {
+            setNotice("submit-notice", "err", "当前提交过于频繁，请稍等片刻再试。");
+          } else {
+            setNotice("submit-notice", "err", "提交未成功（状态码 " + res.status + "），请稍后重试或通过群公告收集表反馈。");
+          }
+        } catch (err) {
+          setNotice("submit-notice", "err", "网络连接异常，请检查网络或改用群公告飞书收集表提交。");
+        } finally {
+          $("btn-submit").disabled = false;
+        }
+      };
+
+      function renderSavedList() {
+        var box = $("saved-list");
+        box.innerHTML = "";
+        var list = loadRecords();
+        if (!list.length) {
+          var tip = document.createElement("span");
+          tip.style.fontSize = "13px";
+          tip.style.color = "var(--muted)";
+          tip.textContent = "本浏览器暂无历史记录，也可直接在下方输入反馈编号查询。";
+          box.appendChild(tip);
+          return;
+        }
+        list.forEach(function (rec) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "saved-pill" + (currentRecord && currentRecord.number === rec.number ? " active" : "");
+          btn.textContent = "#" + rec.number + (rec.summary ? " · " + rec.summary : "");
+          btn.onclick = function () {
+            $("inp-issue-num").value = String(rec.number);
+            queryIssue(rec.number, rec.replyKey);
+          };
+          box.appendChild(btn);
+        });
+      }
+
+      async function queryIssue(num, knownKey) {
+        var n = Number(num);
+        if (!Number.isSafeInteger(n) || n <= 0) {
+          setNotice("reply-notice", "err", "请输入有效的正整数反馈单号（例如 1366）。");
+          return;
+        }
+        var saved = loadRecords().find(function (x) { return x.number === n; });
+        currentRecord = { number: n, replyKey: knownKey || (saved ? saved.replyKey : null) };
+        renderSavedList();
+        setNotice("reply-notice", "ok", "正在查询 #" + n + " 的最新回复…");
+        try {
+          var res = await fetch("/feedback/replies", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ schema: 1, numbers: [n] })
+          });
+          var data = await res.json();
+          if (res.status !== 200 || !data.items || !data.items[0]) {
+            setNotice("reply-notice", "err", "暂时无法读取该反馈单，请稍后再试。");
+            return;
+          }
+          var item = data.items[0];
+          if (item.status !== "ok") {
+            $("reply-result").style.display = "none";
+            setNotice("reply-notice", "err", item.status === "unavailable" ? "未找到 #" + n + "（仅支持查询通过程序内或本页提交的反馈单）。" : "上游读取繁忙，请稍后再试。");
+            return;
+          }
+          $("reply-notice").style.display = "none";
+          $("reply-result").style.display = "block";
+          $("reply-title").textContent = "反馈单 #" + n;
+          $("reply-state").textContent = item.state === "open" ? "处理中" : "已关闭";
+          var cbox = $("comments-box");
+          cbox.innerHTML = "";
+          if (!item.comments || !item.comments.length) {
+            var empty = document.createElement("div");
+            empty.className = "comment";
+            empty.textContent = "已成功收录，自动分诊或开发者回复后将在此显示（通常提交后 30 秒内会有首次自动分诊提示，可再点一次查询刷新）。";
+            cbox.appendChild(empty);
+          } else {
+            item.comments.forEach(function (c) {
+              var div = document.createElement("div");
+              div.className = "comment";
+              var meta = document.createElement("div");
+              meta.className = "comment-meta";
+              meta.textContent = (c.author === "maintainer" ? "开发者回复" : "自动分诊助手") + " · " + new Date(c.createdAt).toLocaleString();
+              var body = document.createElement("div");
+              body.textContent = c.text;
+              div.appendChild(meta);
+              div.appendChild(body);
+              cbox.appendChild(div);
+            });
+          }
+          $("supp-form").style.display = (item.canSupplement && currentRecord.replyKey) ? "block" : "none";
+        } catch (err) {
+          setNotice("reply-notice", "err", "查询网络异常，请稍后重试。");
+        }
+      }
+
+      $("btn-query-num").onclick = function () {
+        queryIssue($("inp-issue-num").value.trim(), null);
+      };
+
+      $("btn-supp").onclick = async function () {
+        if (!currentRecord || !currentRecord.replyKey) return;
+        var text = $("inp-supp").value.trim();
+        if (Array.from(text).length < 5) {
+          setNotice("reply-notice", "err", "补充内容至少需要 5 个字。");
+          return;
+        }
+        $("btn-supp").disabled = true;
+        try {
+          var res = await fetch("/feedback/supplement", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              schema: 1,
+              number: currentRecord.number,
+              replyKey: currentRecord.replyKey,
+              requestId: genUuidV4(),
+              description: text.slice(0, 2000),
+              diagnostics: null,
+              appVersion: $("inp-ver").value.trim() || "1.4.2"
+            })
+          });
+          if (res.status === 201 || res.status === 200) {
+            $("inp-supp").value = "";
+            setNotice("reply-notice", "ok", "补充内容已成功发送至 #" + currentRecord.number + "！");
+          } else {
+            setNotice("reply-notice", "err", "补充发送未成功（状态码 " + res.status + "）。");
+          }
+        } catch (err) {
+          setNotice("reply-notice", "err", "网络异常，请稍后再试。");
+        } finally {
+          $("btn-supp").disabled = false;
+        }
+      };
+    })();
+  </script>
+</body>
+</html>

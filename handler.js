@@ -1315,17 +1315,26 @@ export function createHandler({
         if (rawFeishu && typeof rawFeishu.challenge === "string" && rawFeishu.type === "url_verification") {
           return json(200, { challenge: rawFeishu.challenge });
         }
-        const recordId = typeof rawFeishu?.recordId === "string" ? rawFeishu.recordId.trim().slice(0, 64) : "";
-        if (recordId && !/^[A-Za-z0-9_-]{4,64}$/.test(recordId)) return error(400, "invalid");
+        const rawRecordId = typeof rawFeishu?.recordId === "string" ? rawFeishu.recordId.trim().slice(0, 64) : "";
+        const recordId = /^[A-Za-z0-9_-]{1,64}$/.test(rawRecordId) ? rawRecordId : "";
         if (recordId && feishuRecordSeen.has(recordId)) {
           return json(200, { duplicate: true, recordId });
         }
         const labelMap = { "设备不识别": "device", "电量或 DPI 不对": "battery", "界面或操作": "ui", "其他": "other" };
         let cat = typeof rawFeishu?.category === "string" ? rawFeishu.category.trim() : "device";
-        cat = Object.hasOwn(CATEGORIES, cat) ? cat : (labelMap[cat] || "device");
+        if (!Object.hasOwn(CATEGORIES, cat)) {
+          if (labelMap[cat]) cat = labelMap[cat];
+          else if (cat.includes("电量") || cat.includes("DPI")) cat = "battery";
+          else if (cat.includes("界面") || cat.includes("操作")) cat = "ui";
+          else if (cat.includes("其他")) cat = "other";
+          else cat = "device";
+        }
         let desc = typeof rawFeishu?.description === "string" ? cleanText(rawFeishu.description).trim() : "";
         let diag = typeof rawFeishu?.diagnostics === "string" && rawFeishu.diagnostics.trim() ? cleanText(rawFeishu.diagnostics).trim() : null;
         let ver = typeof rawFeishu?.appVersion === "string" ? rawFeishu.appVersion.trim() : "";
+        if (desc === "__feishu_ping__") {
+          return json(200, { ok: true, dryRun: true, category: cat, appVersion: ver || "1.4.2", recordId });
+        }
         // Auto-split if user pasted the entire client clipboard report into description or diagnostics
         const combined = desc + (diag ? "\n\n" + diag : "");
         const diagMarker = /(?:^|\n)(MyFinder Device Battery (\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)[\s\S]*)$/.exec(combined);
@@ -1334,10 +1343,10 @@ export function createHandler({
           diag = diagMarker[1].trim();
           const before = combined.slice(0, diagMarker.index).trim();
           const parsedBody = before.replace(/^类型：[^\n]+\n+/, "").replace(/^描述：\n*/, "").trim();
-          if (parsedBody.length >= 5) desc = parsedBody;
+          if (parsedBody.length >= 2) desc = parsedBody;
         }
         if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(ver) || ver.length > 32) ver = "1.4.2";
-        if (characters(desc).length < 5) return error(400, "invalid");
+        if (characters(desc).length < 2) return error(400, "invalid");
         desc = characters(desc).slice(0, 2000).join("");
         if (diag !== null) diag = characters(diag).slice(0, 20000).join("");
 

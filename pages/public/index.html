@@ -604,6 +604,35 @@
           $("btn-supp").disabled = false;
         }
       };
+
+      (function applyUrlPrefill() {
+        var rawHash = (window.location.hash || "").replace(/^#/, "");
+        var rawQuery = (window.location.search || "").replace(/^\?/, "");
+        var source = rawHash.indexOf("diagnostics=") !== -1 || rawHash.indexOf("issue=") !== -1 ? rawHash : rawQuery;
+        if (!source) return;
+        try {
+          var params = new URLSearchParams(source);
+          var issueParam = params.get("issue");
+          if (issueParam && /^\d+$/.test(issueParam)) {
+            showTab("replies");
+            $("inp-issue-num").value = issueParam;
+            queryIssue(issueParam, null);
+            return;
+          }
+          var diagParam = params.get("diagnostics");
+          if (diagParam) {
+            if (trySplitReportText(diagParam)) {
+              setNotice("submit-notice", "ok", "已从软件自动带入问题类型、描述与硬件诊断信息，核对无误后直接点「立即提交反馈」即可（也可按 Ctrl+V 粘贴截图）。");
+            } else {
+              $("inp-desc").value = diagParam.trim().slice(0, 2000);
+              updateCount();
+            }
+            if (window.history && window.history.replaceState) {
+              window.history.replaceState(null, "", window.location.pathname);
+            }
+          }
+        } catch (e) {}
+      })();
     })();
   </script>
 </body>

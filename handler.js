@@ -1252,14 +1252,54 @@ export function createHandler({
         if (disabled || typeof token !== "string" || !token) return error(503, "disabled");
         const pausedNow = pauseSeconds();
         if (pausedNow) return error(503, "unavailable", { "Retry-After": String(pausedNow) });
-        let rawFeishu;
+        let rawFeishu = null;
+        let rawText = "";
         try {
-          const text = await request.text();
-          if (text.length > MAX_BODY_BYTES * 2) return error(413, "too_large");
-          rawFeishu = JSON.parse(text);
+          rawText = await request.text();
+          if (rawText.length > MAX_BODY_BYTES * 2) return error(413, "too_large");
         } catch {
           return error(400, "invalid");
         }
+        const contentType = (request.headers.get("content-type") || "").toLowerCase();
+        if (contentType.includes("application/x-www-form-urlencoded")) {
+          const params = new URLSearchParams(rawText);
+          rawFeishu = Object.fromEntries(params.entries());
+        } else {
+          try {
+            const parsed = JSON.parse(rawText);
+            if (parsed && typeof parsed === "object") {
+              rawFeishu = (parsed.fields && typeof parsed.fields === "object")
+                ? { ...parsed, ...parsed.fields }
+                : parsed;
+            }
+          } catch {
+            // Tolerate Feishu raw JSON templates containing unescaped multi-line diagnostics or quotes
+            const params = new URLSearchParams(rawText);
+            if (params.has("description") || params.has("category")) {
+              rawFeishu = Object.fromEntries(params.entries());
+            } else if (rawText.trim().length >= 5) {
+              const recM = /"recordId"\s*:\s*"([A-Za-z0-9_-]{4,64})"/.exec(rawText);
+              const catM = /"category"\s*:\s*"([^"\r\n]{1,32})"/.exec(rawText);
+              const verM = /"appVersion"\s*:\s*"([^"\r\n]{1,32})"/.exec(rawText);
+              const bodyStripped = rawText
+                .replace(/^\s*\{\s*/, "")
+                .replace(/\s*\}\s*$/, "")
+                .replace(/"(?:recordId|category|appVersion)"\s*:\s*"[^"\r\n]*"\s*,?\s*/g, "")
+                .replace(/"(?:description|diagnostics)"\s*:\s*"/g, "\n")
+                .replace(/"\s*,?\s*$/gm, "")
+                .trim();
+              rawFeishu = {
+                recordId: recM ? recM[1] : "",
+                category: catM ? catM[1] : "device",
+                appVersion: verM ? verM[1] : "",
+                description: bodyStripped,
+              };
+            } else {
+              return error(400, "invalid");
+            }
+          }
+        }
+        if (!rawFeishu || typeof rawFeishu !== "object") return error(400, "invalid");
         if (rawFeishu && typeof rawFeishu.challenge === "string" && rawFeishu.type === "url_verification") {
           return json(200, { challenge: rawFeishu.challenge });
         }

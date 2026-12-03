@@ -55,6 +55,7 @@ const FIELDS = ["schema", "category", "description", "diagnostics", "appVersion"
 const SUPPLEMENT_FIELDS = ["schema", "number", "replyKey", "requestId", "description", "diagnostics", "appVersion"];
 const SUPPLEMENT_PREFIX = "<!-- myfinder-supplement:v1 ";
 const TRIAGE_MARKER = "<!-- myfinder-triage:v1 -->";
+const CANONICAL_LINE_RE = /^<!--\s*myfinder-canonical:\s*([1-9][0-9]{0,8})\s*-->$/;
 const REPLY_NOTICE = "<!-- 程序内反馈凭证摘要，请勿删除下一行 -->";
 const REPLY_TTL = 10 * MINUTE;
 
@@ -546,6 +547,7 @@ export function createHandler({
   const normalizedOriginReadsPerDay = normalizeNonNegativeLimit(imageOriginReadsPerDay, DEFAULT_IMAGE_ORIGIN_READS_PER_DAY);
   const devicePack = createDevicePackMirror(fetchImpl, now);
   const replyCache = new Map();
+  const canonicalCache = new Map();
   const imageMemCache = new Map();
   let imageMemCacheBytes = 0;
   const imageMem404 = new Map();
@@ -739,6 +741,63 @@ export function createHandler({
     return true;
   }
 
+  function validCanonicalIssue(issue, stage, status) {
+    if (!issue || typeof issue !== "object" || issue.pull_request) return false;
+    if (!["open", "closed"].includes(issue.state) || typeof issue.locked !== "boolean"
+        || !Number.isSafeInteger(issue.comments) || issue.comments < 0
+        || (issue.body !== null && typeof issue.body !== "string")) {
+      throw new RelayError(stage, status, "bad_body");
+    }
+    return true;
+  }
+
+  function stripCanonicalLines(text) {
+    let fence = null;
+    const kept = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(rawLine);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        if (!fence) fence = marker;
+        else if (marker[0] === fence[0] && marker.length >= fence.length && /^\s*(`{3,}|~{3,})\s*$/.test(rawLine)) fence = null;
+        kept.push(rawLine);
+        continue;
+      }
+      if (!fence && CANONICAL_LINE_RE.test(rawLine.trim())) continue;
+      kept.push(rawLine);
+    }
+    return kept.join("\n").replace(/\n+$/, "");
+  }
+
+  function extractCanonicalNumber(comments, selfNumber) {
+    const self = Number(selfNumber);
+    if (!positiveInteger(self)) return null;
+    let canonical = null;
+    for (const comment of comments) {
+      const text = comment?.body;
+      if (typeof text !== "string") continue;
+      const trustedMaintainer = comment.user?.id === maintainerId && !text.startsWith(SUPPLEMENT_PREFIX);
+      const trustedTriage = comment.user?.id === triageBotId && text.startsWith(TRIAGE_MARKER);
+      if (!trustedMaintainer && !trustedTriage) continue;
+      let fence = null;
+      for (const rawLine of text.split(/\r?\n/)) {
+        const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(rawLine);
+        if (fenceMatch) {
+          const marker = fenceMatch[1];
+          if (!fence) fence = marker;
+          else if (marker[0] === fence[0] && marker.length >= fence.length && /^\s*(`{3,}|~{3,})\s*$/.test(rawLine)) fence = null;
+          continue;
+        }
+        if (fence) continue;
+        const match = CANONICAL_LINE_RE.exec(rawLine.trim());
+        if (!match) continue;
+        const parsed = Number(match[1]);
+        if (positiveInteger(parsed) && parsed !== self) canonical = parsed;
+      }
+    }
+    return canonical;
+  }
+
   function nextComments(link, number, stage, status) {
     if (!link) return null;
     for (const part of link.split(/,(?=\s*<)/)) {
@@ -766,7 +825,7 @@ export function createHandler({
       seen.add(url);
       const cached = cachedPages.find((page) => page.url === url);
       const resource = await githubJson(stage, url, "GET", undefined,
-        { cached, replyRead: stage === "replies_comments" });
+        { cached, replyRead: stage === "replies_comments" || stage === "canonical_comments" });
       if (!Array.isArray(resource.data) || resource.data.length > 100
           || resource.data.some((comment) => !comment || typeof comment !== "object"
             || (comment.body !== null && typeof comment.body !== "string"))) {
@@ -791,20 +850,24 @@ export function createHandler({
     return parsed;
   }
 
-  function publicComments(comments) {
+  function publicComments(comments, { maintainerOnly = false, stage = "replies_comments" } = {}) {
     const selected = new Map();
     for (const comment of comments) {
       let text = comment.body;
       if (typeof text !== "string") continue;
       let author;
       if (comment.user?.id === maintainerId && !text.startsWith(SUPPLEMENT_PREFIX)) author = "maintainer";
-      else if (comment.user?.id === triageBotId && text.startsWith(TRIAGE_MARKER)) {
+      else if (!maintainerOnly && comment.user?.id === triageBotId && text.startsWith(TRIAGE_MARKER)) {
         author = "automation";
         text = text.slice(TRIAGE_MARKER.length).replace(/^\r?\n/, "");
       } else continue;
-      const id = commentId(comment, "replies_comments");
-      commentTime(comment.created_at, "replies_comments");
-      commentTime(comment.updated_at, "replies_comments");
+      if (text.includes("myfinder-canonical:")) {
+        text = stripCanonicalLines(text);
+        if (!text.trim()) continue;
+      }
+      const id = commentId(comment, stage);
+      commentTime(comment.created_at, stage);
+      commentTime(comment.updated_at, stage);
       const points = characters(text);
       selected.set(id, { id, createdAt: comment.created_at, updatedAt: comment.updated_at,
         author, text: points.slice(0, 4000).join(""), truncated: points.length > 4000 });
@@ -813,27 +876,69 @@ export function createHandler({
       || (BigInt(a.id) < BigInt(b.id) ? -1 : 1)).slice(-50);
   }
 
+  async function canonicalFor(number) {
+    if (pauseSeconds()) throw new RelayError("canonical_issue", 0, "paused");
+    const cached = canonicalCache.get(number);
+    if (cached && cached.expires > now()) return cached.data;
+    const resource = await githubJson("canonical_issue", issueURL(number), "GET", undefined,
+      { cached: cached?.resource, allowMissing: true, replyRead: true });
+    let pages = [];
+    let data = null;
+    const issue = resource.data;
+    if (validCanonicalIssue(issue, "canonical_issue", resource.status)) {
+      const result = await commentsFor(number, "canonical_comments", cached?.pages);
+      pages = result.pages;
+      data = {
+        state: issue.state,
+        locked: issue.locked,
+        comments: publicComments(result.comments, { maintainerOnly: true, stage: "canonical_comments" }),
+      };
+    }
+    canonicalCache.delete(number);
+    canonicalCache.set(number, { resource, pages, data, expires: now() + REPLY_TTL });
+    if (canonicalCache.size > 200) canonicalCache.delete(canonicalCache.keys().next().value);
+    return data;
+  }
+
+  function mergeCanonicalItem(baseItem, canonical) {
+    if (!canonical || baseItem.status !== "ok") return baseItem;
+    const merged = new Map();
+    for (const c of baseItem.comments) merged.set(c.id, c);
+    for (const c of canonical.comments) if (!merged.has(c.id)) merged.set(c.id, c);
+    const comments = [...merged.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+      || (BigInt(a.id) < BigInt(b.id) ? -1 : 1)).slice(-50);
+    const state = baseItem.state === "open" ? "open" : canonical.state;
+    const locked = Boolean(baseItem.locked || (baseItem.state !== "open" && canonical.locked));
+    return { ...baseItem, state, locked, comments };
+  }
+
   async function repliesFor(number) {
     // A live breaker takes precedence even over a fresh cache entry.
     if (pauseSeconds()) throw new RelayError("replies_issue", 0, "paused");
     const cached = replyCache.get(number);
-    if (cached && cached.expires > now()) return cached.item;
+    if (cached && cached.expires > now()) {
+      if (!cached.canonicalNumber) return cached.item;
+      return mergeCanonicalItem(cached.item, await canonicalFor(cached.canonicalNumber));
+    }
     const resource = await githubJson("replies_issue", issueURL(number), "GET", undefined,
       { cached: cached?.resource, allowMissing: true, replyRead: true });
     let item = { number, status: "unavailable" };
     let pages = [];
+    let canonicalNumber = null;
     const issue = resource.data;
     if (availableIssue(issue, "replies_issue", resource.status)) {
       const result = await commentsFor(number, "replies_comments", cached?.pages);
       pages = result.pages;
+      canonicalNumber = extractCanonicalNumber(result.comments, number);
       item = { number, status: "ok", state: issue.state, locked: issue.locked,
         canSupplement: issue.state === "open" && !issue.locked && issue.comments < 100 && replyMarker(issue.body) !== null,
         comments: publicComments(result.comments) };
     }
     replyCache.delete(number);
-    replyCache.set(number, { resource, pages, item, expires: now() + REPLY_TTL });
+    replyCache.set(number, { resource, pages, item, canonicalNumber, expires: now() + REPLY_TTL });
     if (replyCache.size > 500) replyCache.delete(replyCache.keys().next().value);
-    return item;
+    if (!canonicalNumber) return item;
+    return mergeCanonicalItem(item, await canonicalFor(canonicalNumber));
   }
 
   async function replies(payload, info) {

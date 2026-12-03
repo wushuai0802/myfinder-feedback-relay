@@ -895,3 +895,87 @@ test("malformed trusted comments and malformed created IDs fail closed without l
   await expectError(await handler(write()), 502, "unavailable");
   assert.deepEqual(logs, [["relay_error stage=supplement_create status=201 kind=bad_body"]]);
 });
+
+test("myfinder-canonical merges canonical maintainer replies, keeps open state until canonical closes, and caches across duplicates", async () => {
+  let canonicalState = "open";
+  const canonicalComments = [
+    comment(801, { body: `${TRIAGE}\nbot greeting on canonical`, user: { id: BOT }, created_at: new Date(NOW - 3000).toISOString(), updated_at: new Date(NOW - 3000).toISOString() }),
+    comment(802, { body: `${supplementMarker()}user supplement on canonical`, user: { id: OWNER }, created_at: new Date(NOW - 2000).toISOString(), updated_at: new Date(NOW - 2000).toISOString() }),
+    comment(803, { body: "正在解析官方驱动，稍后发测试版\n<!-- myfinder-canonical: 500 -->", user: { id: OWNER }, created_at: new Date(NOW + 1000).toISOString(), updated_at: new Date(NOW + 1000).toISOString() }),
+  ];
+  let at = NOW;
+  const { handler, calls, stored } = setup({
+    now: () => at,
+    issue: (num) => {
+      if (num === 800) {
+        // Canonical target may be a web issue without in-app-feedback label.
+        return { number: 800, body: "web tracking issue", labels: [], state: canonicalState, locked: false, comments: canonicalComments.length };
+      }
+      if (num === 500) throw new Error("Must never follow second-hop canonical chain");
+      return issue({ number: num, state: "closed", comments: (stored.get(num) ?? []).length });
+    },
+  });
+  stored.set(37, [
+    comment(10, { body: "已归并至主帖 #800 统一跟进。\n<!-- myfinder-canonical: 800 -->", created_at: new Date(NOW).toISOString(), updated_at: new Date(NOW).toISOString() }),
+  ]);
+  stored.set(38, [
+    comment(11, { body: "<!-- myfinder-canonical: 800 -->", created_at: new Date(NOW).toISOString(), updated_at: new Date(NOW).toISOString() }),
+  ]);
+  stored.set(800, canonicalComments);
+
+  const first = await items(handler, [37, 38]);
+  assert.equal(first.length, 2);
+  // Duplicate #37 is closed on GitHub, so canSupplement is false, but state projects canonical "open" so old clients keep polling!
+  assert.deepEqual(first[0], {
+    number: 37,
+    status: "ok",
+    state: "open",
+    locked: false,
+    canSupplement: false,
+    comments: [
+      { id: "10", createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString(), author: "maintainer", text: "已归并至主帖 #800 统一跟进。", truncated: false },
+      { id: "803", createdAt: new Date(NOW + 1000).toISOString(), updatedAt: new Date(NOW + 1000).toISOString(), author: "maintainer", text: "正在解析官方驱动，稍后发测试版", truncated: false },
+    ],
+  });
+  // Silent marker-only comment (#11 on #38) is omitted instead of emitting an empty bubble.
+  assert.deepEqual(first[1].comments.map((c) => c.id), ["803"]);
+  // #800 was fetched only once across both #37 and #38, and second-hop #500 was never touched!
+  assert.equal(calls.filter((c) => c.url.includes("/issues/800")).length, 2);
+  assert.equal(calls.filter((c) => c.url.includes("/issues/500")).length, 0);
+
+  // Advance past REPLY_TTL, close canonical #800 with a release comment -> #37 transitions to closed with release comment!
+  at += 11 * 60 * 1000;
+  canonicalState = "closed";
+  canonicalComments.push(comment(804, { body: "已在 v1.4.2-beta.7 支持（C 级待实机验证）", created_at: new Date(NOW + 5000).toISOString(), updated_at: new Date(NOW + 5000).toISOString() }));
+  const second = await items(handler, [37]);
+  assert.equal(second[0].state, "closed");
+  assert.deepEqual(second[0].comments.map((c) => c.id), ["10", "803", "804"]);
+});
+
+test("untrusted, supplement, quoted, fenced, self, PR, and missing canonical markers are safely ignored", async () => {
+  const { handler, calls, stored } = setup({
+    issue: (num) => {
+      if (num === 901) return { number: 901, pull_request: {}, state: "open", locked: false, comments: 0, body: "" };
+      if (num === 902) return null;
+      return issue({ number: num, state: "closed", comments: (stored.get(num) ?? []).length });
+    },
+    fetch: (url, init, normal) => url.endsWith("/issues/902") ? new Response("{}", { status: 404 }) : normal(url, init),
+  });
+  stored.set(37, [
+    comment(20, { body: "<!-- myfinder-canonical: 800 -->", user: { id: 999999 } }),
+    comment(21, { body: `${supplementMarker()}\n<!-- myfinder-canonical: 800 -->`, user: { id: OWNER } }),
+    comment(22, { body: "> <!-- myfinder-canonical: 800 -->\n```html\n<!-- myfinder-canonical: 800 -->\n```\n<!-- myfinder-canonical: 37 -->", user: { id: OWNER } }),
+  ]);
+  const res = await items(handler, [37]);
+  assert.equal(res[0].state, "closed");
+  assert.equal(calls.filter((c) => c.url.includes("/issues/800")).length, 0);
+
+  // Canonical pointing to PR (#901) or 404 (#902) falls back cleanly to original issue state without error.
+  stored.set(39, [comment(30, { body: "merged\n<!-- myfinder-canonical: 901 -->" })]);
+  stored.set(40, [comment(31, { body: "merged\n<!-- myfinder-canonical: 902 -->" })]);
+  const fallback = await items(handler, [39, 40]);
+  assert.equal(fallback[0].status, "ok");
+  assert.equal(fallback[0].state, "closed");
+  assert.equal(fallback[1].status, "ok");
+  assert.equal(fallback[1].state, "closed");
+});

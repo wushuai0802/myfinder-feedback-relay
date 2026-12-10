@@ -50,3 +50,25 @@ test("a reused Worker switches to the rotated GitHub binding", async (t) => {
   assert.deepEqual(await after.json(), { error: "denied" });
   assert.deepEqual(requests, [`Bearer ${oldBinding}`, `Bearer ${newBinding}`]);
 });
+
+test("Cloudflare entry serves /update/v2 manifest via FEEDBACK_IMAGES fallback and UPDATE_MANIFESTS override", async () => {
+  const makeBucket = (payloadText) => ({
+    async get(key) {
+      if (key !== "update/v2/latest.json") return null;
+      const bytes = new TextEncoder().encode(payloadText);
+      return { body: bytes, size: bytes.byteLength, etag: "w1", httpEtag: "\"w1\"" };
+    },
+  });
+  const sharedEnv = { FEEDBACK_IMAGES: makeBucket("{\"seq\":10}") };
+  const res1 = await worker.fetch(new Request("https://fb.ugnas.cc/update/v2/latest.json"), sharedEnv);
+  assert.equal(res1.status, 200);
+  assert.deepEqual(await res1.json(), { seq: 10 });
+
+  const splitEnv = {
+    FEEDBACK_IMAGES: makeBucket("{\"seq\":10}"),
+    UPDATE_MANIFESTS: makeBucket("{\"seq\":20}"),
+  };
+  const res2 = await worker.fetch(new Request("https://fb.ugnas.cc/update/v2/latest.json"), splitEnv);
+  assert.equal(res2.status, 200);
+  assert.deepEqual(await res2.json(), { seq: 20 });
+});

@@ -5,6 +5,7 @@ let handler = null;
 let configKey = "";
 let handlerToken;
 let handlerImageStore;
+let handlerUpdateStore;
 
 function parseEnvNonNegativeInt(raw) {
   if (raw === undefined || raw === null || raw === "") return undefined;
@@ -19,6 +20,7 @@ export default {
     const token = typeof env.FEEDBACK_GITHUB_TOKEN === "string" ? env.FEEDBACK_GITHUB_TOKEN.trim() : undefined;
     const feishuWebhookSecret = typeof env.FEISHU_WEBHOOK_SECRET === "string" ? env.FEISHU_WEBHOOK_SECRET.trim() : undefined;
     const imageStore = env.FEEDBACK_IMAGES || null;
+    const updateStore = env.UPDATE_MANIFESTS || imageStore;
     const imageBaseUrl = typeof env.FEEDBACK_PUBLIC_ORIGIN === "string" && env.FEEDBACK_PUBLIC_ORIGIN.trim()
       ? env.FEEDBACK_PUBLIC_ORIGIN.trim() : undefined;
     const imagesDisabled = env.FEEDBACK_IMAGES_DISABLED === "1";
@@ -39,6 +41,7 @@ export default {
       env.FEEDBACK_REPO || "",
       env.FEEDBACK_DISABLED || "",
       imageStore ? "r2" : "-",
+      env.UPDATE_MANIFESTS ? "um" : (imageStore ? "r2" : "-"),
       imageBaseUrl || "",
       imagesDisabled ? "1" : "0",
       addressCreateLimit ?? "",
@@ -52,7 +55,7 @@ export default {
       imageOriginReadsPerDay ?? "",
       imageCache ? "c" : "-",
     ].join("|");
-    if (!handler || key !== configKey || token !== handlerToken || imageStore !== handlerImageStore) {
+    if (!handler || key !== configKey || token !== handlerToken || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
       handler = createHandler({
         token,
         repo: env.FEEDBACK_REPO || undefined,
@@ -62,6 +65,7 @@ export default {
         imageBaseUrl,
         imagesDisabled,
         imageCache,
+        updateStore,
         ...(addressCreateLimit === undefined ? {} : { addressCreateLimit }),
         ...(globalHourLimit === undefined ? {} : { globalHourLimit }),
         ...(globalDayLimit === undefined ? {} : { globalDayLimit }),
@@ -75,6 +79,7 @@ export default {
       configKey = key;
       handlerToken = token;
       handlerImageStore = imageStore;
+      handlerUpdateStore = updateStore;
     }
     const waitUntil = ctx && typeof ctx.waitUntil === "function" ? (promise) => ctx.waitUntil(promise) : null;
     return handler(request, request.headers.get("CF-Connecting-IP") || undefined, { waitUntil });

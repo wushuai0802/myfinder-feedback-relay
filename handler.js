@@ -45,6 +45,16 @@ const DEVICE_PACK_HOSTS = new Set([
 ]);
 const DEVICE_PACK_NAME = /^device-pack-v1-(latest|[1-9][0-9]{0,9})\.json(\.sig)?$/;
 const MAX_DEVICE_PACK_FILES = 64;
+const UPDATE_MANIFEST_PREFIX = "/update/v2/";
+const UPDATE_MANIFEST_KEY_PREFIX = "update/v2/";
+const UPDATE_MANIFEST_CACHE_CONTROL = "public, max-age=120";
+const UPDATE_MANIFEST_NOT_FOUND_CACHE_CONTROL = "public, max-age=30";
+const UPDATE_MANIFEST_MEM_TTL = 60 * 1000;
+const UPDATE_MANIFEST_404_TTL = 30 * 1000;
+const UPDATE_MANIFEST_FILES = Object.freeze({
+  "latest.json": Object.freeze({ contentType: "application/json; charset=utf-8", maxBytes: 262144 }),
+  "latest.json.sig": Object.freeze({ contentType: "application/octet-stream", maxBytes: 16384 }),
+});
 const CATEGORIES = Object.freeze({
   device: "设备不识别",
   battery: "电量或 DPI 不对",
@@ -529,6 +539,8 @@ export function createHandler({
   imageBaseUrl = null,
   imagesDisabled = false,
   imageCache = null,
+  updateStore = null,
+  updateCache = null,
   monthlyImageCountLimit = DEFAULT_MONTHLY_IMAGE_COUNT_LIMIT,
   monthlyImageBytesLimit = DEFAULT_MONTHLY_IMAGE_BYTES_LIMIT,
   imageOriginReadsPerMin = DEFAULT_IMAGE_ORIGIN_READS_PER_MIN,
@@ -546,6 +558,10 @@ export function createHandler({
   const normalizedOriginReadsPerMin = normalizeNonNegativeLimit(imageOriginReadsPerMin, DEFAULT_IMAGE_ORIGIN_READS_PER_MIN);
   const normalizedOriginReadsPerDay = normalizeNonNegativeLimit(imageOriginReadsPerDay, DEFAULT_IMAGE_ORIGIN_READS_PER_DAY);
   const devicePack = createDevicePackMirror(fetchImpl, now);
+  const effectiveUpdateStore = updateStore || imageStore;
+  const effectiveUpdateCache = updateCache !== null ? updateCache : imageCache;
+  const updateMemCache = new Map();
+  const updateMem404 = new Map();
   const replyCache = new Map();
   const canonicalCache = new Map();
   const imageMemCache = new Map();
@@ -562,6 +578,7 @@ export function createHandler({
   const reserveImageUploadAddress = slidingQuota(normalizedImageUploadAddressLimit, HOUR);
   const reserveImageOriginReadMinute = slidingQuota(normalizedOriginReadsPerMin, MINUTE);
   const reserveImageOriginReadDay = slidingQuota(normalizedOriginReadsPerDay, DAY);
+  const reserveManifestRead = slidingQuota(60, MINUTE);
   let pausedUntil = 0;
   let latestRateLimit = null;
   // The creation quota stores only address hashes, success timestamps and pending counts.
@@ -1258,6 +1275,172 @@ export function createHandler({
     return response;
   }
 
+  async function readR2BoundedBytes(object, maxBytes, stage) {
+    if (Number.isSafeInteger(object.size) && object.size > maxBytes) {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      throw new RelayError(stage, 0, "too_large");
+    }
+    if (object.body instanceof Uint8Array) {
+      if (object.body.byteLength > maxBytes) throw new RelayError(stage, 0, "too_large");
+      return new Uint8Array(object.body);
+    }
+    if (object.body && typeof object.body.getReader === "function") {
+      const reader = object.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              void reader.cancel().catch(() => {});
+              throw new RelayError(stage, 0, "too_large");
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return out;
+    }
+    if (typeof object.arrayBuffer === "function") {
+      const buf = new Uint8Array(await object.arrayBuffer());
+      if (buf.byteLength > maxBytes) throw new RelayError(stage, 0, "too_large");
+      return buf;
+    }
+    return null;
+  }
+
+  async function serveUpdateManifest(request, info, rawName, context = {}) {
+    if (!Object.prototype.hasOwnProperty.call(UPDATE_MANIFEST_FILES, rawName)) {
+      return error(404, "invalid");
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return error(405, "invalid", { Allow: "GET, HEAD" });
+    }
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function") {
+      return error(404, "invalid");
+    }
+    const spec = UPDATE_MANIFEST_FILES[rawName];
+    const key = await hashAddress(info);
+    const at = now();
+    const reservation = reserveManifestRead(key, at);
+    if (reservation.retry) return limited(reservation.retry);
+
+    const r2Key = `${UPDATE_MANIFEST_KEY_PREFIX}${rawName}`;
+    const negExp = updateMem404.get(r2Key);
+    if (negExp !== undefined) {
+      if (negExp > at) return error(404, "invalid");
+      updateMem404.delete(r2Key);
+    }
+    const memEntry = updateMemCache.get(r2Key);
+    if (memEntry) {
+      if (memEntry.expires > at) {
+        if (matchesETag(request.headers.get("if-none-match"), memEntry.etag)) {
+          return new Response(null, { status: 304, headers: memEntry.headers });
+        }
+        if (request.method === "HEAD") {
+          return new Response(null, { status: 200, headers: memEntry.headers });
+        }
+        return new Response(memEntry.bytes, { status: 200, headers: memEntry.headers });
+      }
+      updateMemCache.delete(r2Key);
+    }
+
+    const cacheKey = new Request(`https://update-cache.internal${UPDATE_MANIFEST_PREFIX}${rawName}`, { method: "GET" });
+    if (effectiveUpdateCache && typeof effectiveUpdateCache.match === "function") {
+      let cached = null;
+      try { cached = await effectiveUpdateCache.match(cacheKey); } catch { cached = null; }
+      if (cached) {
+        if (cached.status === 404) {
+          if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+          return error(404, "invalid");
+        }
+        if (cached.status === 200) {
+          const cachedHeaders = new Headers(cached.headers);
+          const cachedEtag = cachedHeaders.get("etag");
+          if (matchesETag(request.headers.get("if-none-match"), cachedEtag)) {
+            if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+            return new Response(null, { status: 304, headers: cachedHeaders });
+          }
+          if (request.method === "HEAD") {
+            if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+            return new Response(null, { status: 200, headers: cachedHeaders });
+          }
+          return new Response(cached.body, { status: 200, headers: cachedHeaders });
+        }
+      }
+    }
+
+    let object;
+    try {
+      object = request.method === "HEAD" && typeof effectiveUpdateStore.head === "function"
+        ? await effectiveUpdateStore.head(r2Key) : await effectiveUpdateStore.get(r2Key);
+    } catch {
+      throw new RelayError("update_manifest", 0, "storage");
+    }
+    if (!object) {
+      updateMem404.set(r2Key, now() + UPDATE_MANIFEST_404_TTL);
+      if (effectiveUpdateCache && typeof effectiveUpdateCache.put === "function") {
+        scheduleBackground(context, effectiveUpdateCache.put(cacheKey, new Response(null, {
+          status: 404,
+          headers: { "Cache-Control": UPDATE_MANIFEST_NOT_FOUND_CACHE_CONTROL },
+        })));
+      }
+      return error(404, "invalid");
+    }
+    if (Number.isSafeInteger(object.size) && object.size > spec.maxBytes) {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      throw new RelayError("update_manifest", 0, "too_large");
+    }
+
+    const etag = object.httpEtag || (typeof object.etag === "string" && object.etag ? `"${object.etag.replace(/^"+|"+$/g, "")}"` : null);
+    if (request.method === "HEAD") {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      const headHeaders = {
+        "Content-Type": spec.contentType,
+        "Cache-Control": UPDATE_MANIFEST_CACHE_CONTROL,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        ...(etag ? { ETag: etag } : {}),
+        ...(Number.isSafeInteger(object.size) && object.size >= 0 ? { "Content-Length": String(object.size) } : {}),
+      };
+      if (matchesETag(request.headers.get("if-none-match"), etag)) {
+        return new Response(null, { status: 304, headers: headHeaders });
+      }
+      return new Response(null, { status: 200, headers: headHeaders });
+    }
+
+    const bytes = await readR2BoundedBytes(object, spec.maxBytes, "update_manifest");
+    if (bytes === null) return error(404, "invalid");
+    const headers = {
+      "Content-Type": spec.contentType,
+      "Cache-Control": UPDATE_MANIFEST_CACHE_CONTROL,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Content-Length": String(bytes.byteLength),
+      ...(etag ? { ETag: etag } : {}),
+    };
+    if (matchesETag(request.headers.get("if-none-match"), etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    updateMemCache.set(r2Key, { bytes: new Uint8Array(bytes), headers, etag, expires: now() + UPDATE_MANIFEST_MEM_TTL });
+    const response = new Response(bytes, { status: 200, headers });
+    if (effectiveUpdateCache && typeof effectiveUpdateCache.put === "function") {
+      scheduleBackground(context, effectiveUpdateCache.put(cacheKey, response.clone()));
+    }
+    return response;
+  }
+
   async function supplement(payload, info, requestUrl) {
     const key = await hashAddress(info);
     const attempt = reserveSupplementAttempt(key, now());
@@ -1332,12 +1515,18 @@ export function createHandler({
   return async (request, info, context = {}) => {
     let isDevicePack = false;
     let isImageRoute = false;
+    let isUpdateManifest = false;
     try {
       const path = new URL(request.url).pathname;
       if (path.startsWith(DEVICE_PACK_PREFIX)) {
         isDevicePack = true;
         // pathname stays encoded: never decode or reinterpret the filename.
         return devicePackResponse(await devicePack(request, info, path.slice(DEVICE_PACK_PREFIX.length)), request.method);
+      }
+      if (path.startsWith(UPDATE_MANIFEST_PREFIX)) {
+        isUpdateManifest = true;
+        // pathname stays encoded: never decode or reinterpret the manifest filename.
+        return await serveUpdateManifest(request, info, path.slice(UPDATE_MANIFEST_PREFIX.length), context);
       }
       if (path.startsWith(IMAGE_ROUTE_PREFIX)) {
         isImageRoute = true;
@@ -1592,11 +1781,10 @@ export function createHandler({
         return error(503, "images_unavailable");
       }
       let paused = 0;
-      try { if (!isDevicePack && !isImageRoute) paused = pauseSeconds(); } catch { /* Keep unexpected failures sanitized. */ }
+      try { if (!isDevicePack && !isImageRoute && !isUpdateManifest) paused = pauseSeconds(); } catch { /* Keep unexpected failures sanitized. */ }
       if (paused) return error(503, "unavailable", { "Retry-After": String(paused) });
       const response = error(502, "unavailable");
-      if (isDevicePack) return devicePackResponse(response, request.method);
-      if (isImageRoute) return devicePackResponse(response, request.method);
+      if (isDevicePack || isImageRoute || isUpdateManifest) return devicePackResponse(response, request.method);
       return response;
     }
   };

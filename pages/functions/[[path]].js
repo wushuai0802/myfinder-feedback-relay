@@ -3,6 +3,7 @@ const API_PREFIXES = [
   "/feedback",
   "/images/v1/",
   "/device-pack/v1/",
+  "/update/v2/",
   "/feishu/",
 ];
 
@@ -11,6 +12,7 @@ function isRelayApiPath(pathname) {
   if (pathname.startsWith("/feedback/")) return true;
   if (pathname.startsWith("/images/v1/")) return true;
   if (pathname.startsWith("/device-pack/v1/")) return true;
+  if (pathname.startsWith("/update/v2/")) return true;
   if (pathname.startsWith("/feishu/")) return true;
   return false;
 }

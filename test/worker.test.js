@@ -72,3 +72,47 @@ test("Cloudflare entry serves /update/v2 manifest via FEEDBACK_IMAGES fallback a
   assert.equal(res2.status, 200);
   assert.deepEqual(await res2.json(), { seq: 20 });
 });
+
+test("Cloudflare Pages proxy forwards /update/v2/ routes to RELAY service and blocks unknown paths", async () => {
+  const { onRequest } = await import("../pages/functions/[[path]].js");
+  const forwardedUrls = [];
+  const makeContext = (url) => ({
+    request: new Request(url),
+    env: {
+      RELAY: {
+        async fetch(req) {
+          forwardedUrls.push(new URL(req.url).pathname);
+          return new Response(
+            JSON.stringify({ proxied: new URL(req.url).pathname }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      },
+    },
+    async next() {
+      return new Response("static-home", { status: 200 });
+    },
+  });
+
+  const manifestRes = await onRequest(makeContext("https://fb.ugnas.cc/update/v2/latest.json"));
+  assert.equal(manifestRes.status, 200);
+  assert.deepEqual(await manifestRes.json(), { proxied: "/update/v2/latest.json" });
+
+  const sigRes = await onRequest(makeContext("https://fb.ugnas.cc/update/v2/latest.json.sig"));
+  assert.equal(sigRes.status, 200);
+  assert.deepEqual(await sigRes.json(), { proxied: "/update/v2/latest.json.sig" });
+
+  const otherUpdateRes = await onRequest(makeContext("https://fb.ugnas.cc/update/v2/other.json"));
+  assert.equal(otherUpdateRes.status, 200);
+  assert.deepEqual(await otherUpdateRes.json(), { proxied: "/update/v2/other.json" });
+
+  assert.deepEqual(forwardedUrls, [
+    "/update/v2/latest.json",
+    "/update/v2/latest.json.sig",
+    "/update/v2/other.json",
+  ]);
+
+  const unknownRes = await onRequest(makeContext("https://fb.ugnas.cc/unknown"));
+  assert.equal(unknownRes.status, 404);
+  assert.deepEqual(await unknownRes.json(), { error: "invalid" });
+});

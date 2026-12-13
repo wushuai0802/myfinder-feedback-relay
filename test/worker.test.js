@@ -106,10 +106,32 @@ test("Cloudflare Pages proxy forwards /update/v2/ routes to RELAY service and bl
   assert.equal(otherUpdateRes.status, 200);
   assert.deepEqual(await otherUpdateRes.json(), { proxied: "/update/v2/other.json" });
 
+  let forwardedSupporterHeader = null;
+  const sponsorRes = await onRequest({
+    request: new Request("https://fb.ugnas.cc/update/v2/sponsor/1.4.4-beta.1/SHA256SUMS.txt", {
+      headers: { "X-MyFinder-Supporter": "MF-SUP1.test-header" },
+    }),
+    env: {
+      RELAY: {
+        async fetch(req) {
+          forwardedUrls.push(new URL(req.url).pathname);
+          forwardedSupporterHeader = req.headers.get("x-myfinder-supporter");
+          return new Response("ok", { status: 200 });
+        },
+      },
+    },
+    async next() {
+      return new Response("static-home", { status: 200 });
+    },
+  });
+  assert.equal(sponsorRes.status, 200);
+  assert.equal(forwardedSupporterHeader, "MF-SUP1.test-header");
+
   assert.deepEqual(forwardedUrls, [
     "/update/v2/latest.json",
     "/update/v2/latest.json.sig",
     "/update/v2/other.json",
+    "/update/v2/sponsor/1.4.4-beta.1/SHA256SUMS.txt",
   ]);
 
   const unknownRes = await onRequest(makeContext("https://fb.ugnas.cc/unknown"));

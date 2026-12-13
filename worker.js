@@ -33,6 +33,11 @@ export default {
     const monthlyImageBytesLimit = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_MONTHLY_MAX_BYTES);
     const imageOriginReadsPerMin = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_ORIGIN_READS_PER_MIN);
     const imageOriginReadsPerDay = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_ORIGIN_READS_PER_DAY);
+    const supporterRevokedHashes = typeof env.SUPPORTER_REVOKED_HASHES === "string"
+      ? env.SUPPORTER_REVOKED_HASHES.trim() : "";
+    const sponsorCoffeeHourLimit = parseEnvNonNegativeInt(env.SPONSOR_COFFEE_HOUR_LIMIT);
+    const sponsorFounderHourLimit = parseEnvNonNegativeInt(env.SPONSOR_FOUNDER_HOUR_LIMIT);
+    const sponsorAddressHourLimit = parseEnvNonNegativeInt(env.SPONSOR_ADDRESS_HOUR_LIMIT);
     const imageCache = typeof globalThis.caches !== "undefined" && globalThis.caches?.default
       ? globalThis.caches.default : null;
     const key = [
@@ -53,6 +58,10 @@ export default {
       monthlyImageBytesLimit ?? "",
       imageOriginReadsPerMin ?? "",
       imageOriginReadsPerDay ?? "",
+      supporterRevokedHashes,
+      sponsorCoffeeHourLimit ?? "",
+      sponsorFounderHourLimit ?? "",
+      sponsorAddressHourLimit ?? "",
       imageCache ? "c" : "-",
     ].join("|");
     if (!handler || key !== configKey || token !== handlerToken || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
@@ -75,6 +84,10 @@ export default {
         ...(monthlyImageBytesLimit === undefined ? {} : { monthlyImageBytesLimit }),
         ...(imageOriginReadsPerMin === undefined ? {} : { imageOriginReadsPerMin }),
         ...(imageOriginReadsPerDay === undefined ? {} : { imageOriginReadsPerDay }),
+        ...(supporterRevokedHashes ? { supporterRevokedHashes } : {}),
+        ...(sponsorCoffeeHourLimit === undefined ? {} : { sponsorCoffeeHourLimit }),
+        ...(sponsorFounderHourLimit === undefined ? {} : { sponsorFounderHourLimit }),
+        ...(sponsorAddressHourLimit === undefined ? {} : { sponsorAddressHourLimit }),
       });
       configKey = key;
       handlerToken = token;

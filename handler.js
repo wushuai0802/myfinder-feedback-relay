@@ -55,6 +55,28 @@ const UPDATE_MANIFEST_FILES = Object.freeze({
   "latest.json": Object.freeze({ contentType: "application/json; charset=utf-8", maxBytes: 262144 }),
   "latest.json.sig": Object.freeze({ contentType: "application/octet-stream", maxBytes: 16384 }),
 });
+const SPONSOR_UPDATE_PREFIX = "/update/v2/sponsor/";
+const SPONSOR_PACKAGE_KEY_PREFIX = "update/v2/packages/";
+const SPONSOR_TOKEN_PREFIX = "MF-SUP1.";
+const SPONSOR_APP_ID = "myfinder-device-battery";
+const SPONSOR_ELIGIBLE_TIERS = new Set(["coffee", "founder"]);
+const SPONSOR_MAX_TOKEN_LENGTH = 2048;
+const SPONSOR_MAX_PAYLOAD_BYTES = 1024;
+const SPONSOR_MAX_SIG_BYTES = 1024;
+const SPONSOR_MAX_PACKAGE_BYTES = 100 * 1024 * 1024;
+const SPONSOR_MAX_SUMS_BYTES = 262144;
+const SPONSOR_MAX_SUMS_SIG_BYTES = 16384;
+const DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT = 8;
+const DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT = 16;
+const DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT = 24;
+const SPONSOR_VERSION_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?$/;
+const DEFAULT_SUPPORTER_PUBLIC_JWK = Object.freeze({
+  kty: "RSA",
+  n: "5Rp-cdwPDCkEarIn8skfCaDyZ_wpPWKgeWyLNTDWrd3kkpOW9rcsLWrvyYObwQ8NNfnsGlqMYsc6BzOb6ZnUxTkDbwZAn-6QB9MEh8PrkG9PL4ZbcSco4dmr2hi9D5EurnIHpDCQd-75u4yMiMd93VprToE7w_sSOXXmHk602ny5TXtLdNTIWSRMT9RAZ5hxwFnRekflG1fmrxXyuO72gzRy7XVvNrHRa_TwrDVGMxg1djpYs7OFtZXTX6dszekah5OSg9d4or1fUK8ll71xBFTswiD4JQ_3tQ3y66MIjoKJM9KQp41Q4-WiXgKCnWe1vpZiM_IJlMB2agdjSmYfQoxBiWuL2dc0PAJrAeyuLBq348NnBw3ik7J7h9MbFMHsHG5oFyAZR10X-GPzsSAvLSiPvaNn3bnYE9NhKm6FMGJjRS1ecsQ-YUhRBatMjSwRDtbkGFmnadynp0GV5r2lyjZXeaF7PeLAXotPwUrXMriIj-1W4BhPVoe4X9M-BKqZ",
+  e: "AQAB",
+  alg: "RS256",
+  ext: false,
+});
 const CATEGORIES = Object.freeze({
   device: "设备不识别",
   battery: "电量或 DPI 不对",
@@ -515,6 +537,167 @@ async function readR2Json(object) {
   throw new Error("unreadable");
 }
 
+function decodeBase64Url(segment, maxBytes) {
+  if (typeof segment !== "string" || segment.length === 0 || segment.length > maxBytes * 2) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(segment)) return null;
+  const mod = segment.length % 4;
+  if (mod === 1) return null;
+  let padded = segment.replace(/-/g, "+").replace(/_/g, "/");
+  if (mod === 2) padded += "==";
+  else if (mod === 3) padded += "=";
+  let binary;
+  try {
+    binary = atob(padded);
+  } catch {
+    return null;
+  }
+  if (binary.length === 0 || binary.length > maxBytes) return null;
+  const canonical = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  if (canonical !== segment) return null;
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function sha256Hex(text) {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function parseSponsorPackagePath(rawRest) {
+  if (typeof rawRest !== "string" || !rawRest || rawRest.includes("%") || rawRest.includes("\\") || rawRest.includes("..")) {
+    return null;
+  }
+  const slash = rawRest.indexOf("/");
+  if (slash <= 0 || slash === rawRest.length - 1 || rawRest.indexOf("/", slash + 1) !== -1) {
+    return null;
+  }
+  const version = rawRest.slice(0, slash);
+  const filename = rawRest.slice(slash + 1);
+  if (!SPONSOR_VERSION_RE.test(version)) return null;
+  const zipName = `myfinder-device-battery-v${version}-windows-x64.zip`;
+  let spec = null;
+  if (filename === zipName) {
+    spec = { contentType: "application/zip", maxBytes: SPONSOR_MAX_PACKAGE_BYTES, attachment: true };
+  } else if (filename === "SHA256SUMS.txt") {
+    spec = { contentType: "text/plain; charset=utf-8", maxBytes: SPONSOR_MAX_SUMS_BYTES, attachment: false };
+  } else if (filename === "SHA256SUMS.txt.sig") {
+    spec = { contentType: "application/octet-stream", maxBytes: SPONSOR_MAX_SUMS_SIG_BYTES, attachment: false };
+  }
+  if (!spec) return null;
+  return {
+    version,
+    filename,
+    r2Key: `${SPONSOR_PACKAGE_KEY_PREFIX}${version}/${filename}`,
+    ...spec,
+  };
+}
+
+function parseRevokedHashes(raw) {
+  const fullSet = new Set();
+  const prefixSet = new Set();
+  const items = Array.isArray(raw) || raw instanceof Set
+    ? Array.from(raw)
+    : typeof raw === "string"
+      ? raw.split(/[\s,;]+/)
+      : [];
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().toLowerCase();
+    if (!/^[0-9a-f]{12,64}$/.test(clean)) continue;
+    if (clean.length === 64) fullSet.add(clean);
+    else prefixSet.add(clean);
+  }
+  return { fullSet, prefixSet };
+}
+
+function isRevokedTokenHash(tokenHash, revoked) {
+  if (!revoked || typeof tokenHash !== "string") return false;
+  if (revoked.fullSet.has(tokenHash)) return true;
+  for (const prefix of revoked.prefixSet) {
+    if (tokenHash.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+async function verifySupporterHeader(rawHeader, getCryptoKey, revoked) {
+  if (typeof rawHeader !== "string" || !rawHeader.trim()) {
+    return { ok: false, status: 401, code: "unauthorized" };
+  }
+  const trimmed = rawHeader.replace(/\s+/g, "");
+  if (trimmed.length > SPONSOR_MAX_TOKEN_LENGTH || !trimmed.startsWith(SPONSOR_TOKEN_PREFIX)) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  const rest = trimmed.slice(SPONSOR_TOKEN_PREFIX.length);
+  const dot = rest.indexOf(".");
+  if (dot <= 0 || dot === rest.length - 1 || rest.indexOf(".", dot + 1) !== -1) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  const payloadBytes = decodeBase64Url(rest.slice(0, dot), SPONSOR_MAX_PAYLOAD_BYTES);
+  const sigBytes = decodeBase64Url(rest.slice(dot + 1), SPONSOR_MAX_SIG_BYTES);
+  if (!payloadBytes || !sigBytes) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  if (payloadBytes.length >= 3 && payloadBytes[0] === 0xef && payloadBytes[1] === 0xbb && payloadBytes[2] === 0xbf) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  let rawText;
+  try {
+    rawText = new TextDecoder("utf-8", { fatal: true }).decode(payloadBytes);
+  } catch {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(rawText);
+  } catch {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  if (payload.v !== 1 || payload.app !== SPONSOR_APP_ID) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  if (payload.key_id !== undefined && payload.key_id !== null && payload.key_id !== "" && payload.key_id !== "primary") {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+  const nick = typeof payload.nick === "string"
+    ? payload.nick.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "").trim()
+    : "";
+  if (!nick || nick.length > 64) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+
+  let cryptoKey;
+  try {
+    cryptoKey = await getCryptoKey();
+  } catch {
+    throw new RelayError("sponsor_package", 0, "config");
+  }
+  let verified = false;
+  try {
+    verified = await globalThis.crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sigBytes, payloadBytes);
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    return { ok: false, status: 401, code: "invalid_token" };
+  }
+
+  const tokenHash = await sha256Hex(trimmed);
+  if (isRevokedTokenHash(tokenHash, revoked)) {
+    return { ok: false, status: 403, code: "revoked" };
+  }
+  const tier = typeof payload.tier === "string" && payload.tier.trim()
+    ? payload.tier.trim().toLowerCase()
+    : "supporter";
+  if (!SPONSOR_ELIGIBLE_TIERS.has(tier)) {
+    return { ok: false, status: 403, code: "tier_required" };
+  }
+  return { ok: true, tier, tokenHash };
+}
+
 /**
  * Portable Fetch handler. info may be a hostname string or Deno's serve info.
  * Missing addresses share one bucket; forwarded headers are never trusted.
@@ -545,6 +728,11 @@ export function createHandler({
   monthlyImageBytesLimit = DEFAULT_MONTHLY_IMAGE_BYTES_LIMIT,
   imageOriginReadsPerMin = DEFAULT_IMAGE_ORIGIN_READS_PER_MIN,
   imageOriginReadsPerDay = DEFAULT_IMAGE_ORIGIN_READS_PER_DAY,
+  supporterPublicJwk = DEFAULT_SUPPORTER_PUBLIC_JWK,
+  supporterRevokedHashes = "",
+  sponsorCoffeeHourLimit = DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT,
+  sponsorFounderHourLimit = DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT,
+  sponsorAddressHourLimit = DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT,
 } = {}) {
   if (typeof token === "string") token = token.trim();
   if (typeof feishuWebhookSecret === "string") feishuWebhookSecret = feishuWebhookSecret.trim();
@@ -557,6 +745,26 @@ export function createHandler({
   const normalizedMonthlyImageBytesLimit = normalizeNonNegativeLimit(monthlyImageBytesLimit, DEFAULT_MONTHLY_IMAGE_BYTES_LIMIT);
   const normalizedOriginReadsPerMin = normalizeNonNegativeLimit(imageOriginReadsPerMin, DEFAULT_IMAGE_ORIGIN_READS_PER_MIN);
   const normalizedOriginReadsPerDay = normalizeNonNegativeLimit(imageOriginReadsPerDay, DEFAULT_IMAGE_ORIGIN_READS_PER_DAY);
+  const normalizedSponsorCoffeeLimit = normalizeNonNegativeLimit(sponsorCoffeeHourLimit, DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT);
+  const normalizedSponsorFounderLimit = normalizeNonNegativeLimit(sponsorFounderHourLimit, DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT);
+  const normalizedSponsorAddressLimit = normalizeNonNegativeLimit(sponsorAddressHourLimit, DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT);
+  const revokedHashes = parseRevokedHashes(supporterRevokedHashes);
+  let supporterKeyPromise = null;
+  function getSupporterKey() {
+    if (!supporterKeyPromise) {
+      supporterKeyPromise = globalThis.crypto.subtle.importKey(
+        "jwk",
+        supporterPublicJwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"],
+      ).catch((err) => {
+        supporterKeyPromise = null;
+        throw err;
+      });
+    }
+    return supporterKeyPromise;
+  }
   const devicePack = createDevicePackMirror(fetchImpl, now);
   const effectiveUpdateStore = updateStore || imageStore;
   const effectiveUpdateCache = updateCache !== null ? updateCache : imageCache;
@@ -579,6 +787,9 @@ export function createHandler({
   const reserveImageOriginReadMinute = slidingQuota(normalizedOriginReadsPerMin, MINUTE);
   const reserveImageOriginReadDay = slidingQuota(normalizedOriginReadsPerDay, DAY);
   const reserveManifestRead = slidingQuota(60, MINUTE);
+  const reserveSponsorCoffeeToken = slidingQuota(normalizedSponsorCoffeeLimit, HOUR);
+  const reserveSponsorFounderToken = slidingQuota(normalizedSponsorFounderLimit, HOUR);
+  const reserveSponsorAddressRead = slidingQuota(normalizedSponsorAddressLimit, HOUR);
   let pausedUntil = 0;
   let latestRateLimit = null;
   // The creation quota stores only address hashes, success timestamps and pending counts.
@@ -1441,6 +1652,90 @@ export function createHandler({
     return response;
   }
 
+  async function serveSponsorPackage(request, info, rawRest) {
+    const respond = (res) => devicePackResponse(res, request.method);
+    const spec = parseSponsorPackagePath(rawRest);
+    if (!spec) {
+      return respond(error(404, "invalid", { "Cache-Control": "no-store" }));
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return respond(error(405, "invalid", { Allow: "GET, HEAD", "Cache-Control": "no-store" }));
+    }
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function") {
+      return respond(error(404, "invalid", { "Cache-Control": "no-store" }));
+    }
+    const auth = await verifySupporterHeader(
+      request.headers.get("x-myfinder-supporter"),
+      getSupporterKey,
+      revokedHashes,
+    );
+    if (!auth.ok) {
+      return respond(error(auth.status, auth.code, {
+        "Cache-Control": "no-store",
+        Vary: "X-MyFinder-Supporter",
+      }));
+    }
+    const at = now();
+    const addrKey = await hashAddress(info);
+    const reserveToken = auth.tier === "founder" ? reserveSponsorFounderToken : reserveSponsorCoffeeToken;
+    const tokenReservation = reserveToken(auth.tokenHash, at);
+    if (tokenReservation.retry) {
+      return respond(error(429, "rate_limited", {
+        "Retry-After": String(tokenReservation.retry),
+        "Cache-Control": "no-store",
+        Vary: "X-MyFinder-Supporter",
+      }));
+    }
+    const addressReservation = reserveSponsorAddressRead(addrKey, at);
+    if (addressReservation.retry) {
+      tokenReservation.release();
+      return respond(error(429, "rate_limited", {
+        "Retry-After": String(addressReservation.retry),
+        "Cache-Control": "no-store",
+        Vary: "X-MyFinder-Supporter",
+      }));
+    }
+
+    let object;
+    try {
+      object = request.method === "HEAD" && typeof effectiveUpdateStore.head === "function"
+        ? await effectiveUpdateStore.head(spec.r2Key)
+        : await effectiveUpdateStore.get(spec.r2Key);
+    } catch {
+      tokenReservation.release();
+      addressReservation.release();
+      throw new RelayError("sponsor_package", 0, "storage");
+    }
+    if (!object) {
+      return respond(error(404, "invalid", {
+        "Cache-Control": "no-store",
+        Vary: "X-MyFinder-Supporter",
+      }));
+    }
+    if (Number.isSafeInteger(object.size) && object.size > spec.maxBytes) {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      throw new RelayError("sponsor_package", 0, "too_large");
+    }
+
+    const headers = {
+      "Content-Type": spec.contentType,
+      "Cache-Control": "private, no-store",
+      Vary: "X-MyFinder-Supporter",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      ...(Number.isSafeInteger(object.size) && object.size >= 0 ? { "Content-Length": String(object.size) } : {}),
+      ...(spec.attachment ? { "Content-Disposition": `attachment; filename="${spec.filename}"` } : {}),
+    };
+    if (request.method === "HEAD") {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      return new Response(null, { status: 200, headers });
+    }
+    if (object.body === undefined || object.body === null) {
+      return error(404, "invalid", { "Cache-Control": "no-store", Vary: "X-MyFinder-Supporter" });
+    }
+    return new Response(object.body, { status: 200, headers });
+  }
+
   async function supplement(payload, info, requestUrl) {
     const key = await hashAddress(info);
     const attempt = reserveSupplementAttempt(key, now());
@@ -1522,6 +1817,11 @@ export function createHandler({
         isDevicePack = true;
         // pathname stays encoded: never decode or reinterpret the filename.
         return devicePackResponse(await devicePack(request, info, path.slice(DEVICE_PACK_PREFIX.length)), request.method);
+      }
+      if (path.startsWith(SPONSOR_UPDATE_PREFIX)) {
+        isUpdateManifest = true;
+        // pathname stays encoded: never decode or reinterpret version/filename.
+        return await serveSponsorPackage(request, info, path.slice(SPONSOR_UPDATE_PREFIX.length));
       }
       if (path.startsWith(UPDATE_MANIFEST_PREFIX)) {
         isUpdateManifest = true;

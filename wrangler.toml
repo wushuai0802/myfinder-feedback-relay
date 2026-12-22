@@ -6,6 +6,14 @@ compatibility_date = "2025-01-01"
 binding = "FEEDBACK_IMAGES"
 bucket_name = "myfinder-feedback-images"
 
+[[durable_objects.bindings]]
+name = "QQ_VIP_REGISTRY"
+class_name = "QqVipRegistry"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QqVipRegistry"]
+
 [vars]
 FEEDBACK_PUBLIC_ORIGIN = "https://fb.ugnas.cc"
 FEEDBACK_ADDRESS_HOUR_LIMIT = "10"
@@ -18,3 +26,6 @@ FEEDBACK_IMAGE_MONTHLY_MAX_COUNT = "1500"
 FEEDBACK_IMAGE_MONTHLY_MAX_BYTES = "524288000"
 FEEDBACK_IMAGE_ORIGIN_READS_PER_MIN = "60"
 FEEDBACK_IMAGE_ORIGIN_READS_PER_DAY = "2000"
+QQ_VIP_GROUP_ID = "1141321904"
+QQ_VIP_GROUP_NAME = "My Devices Battery VIP"
+QQ_VIP_CODE_TTL_SECONDS = "1800"

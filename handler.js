@@ -1,3 +1,10 @@
+import {
+  DEFAULT_QQ_VIP_CODE_TTL_SECONDS,
+  QQ_JOIN_CODE_RE,
+  QQ_NUMBER_RE,
+  resolveEntitlementId,
+} from "./qq_vip_logic.js";
+
 const DEFAULT_REPO = "wushuai0802/myfinder-device-battery";
 const DEFAULT_IMAGE_ORIGIN = "https://myfinder-feedback-relay.wushuai591459380.workers.dev";
 const MAX_BODY_BYTES = 32768;
@@ -59,6 +66,23 @@ const SPONSOR_UPDATE_PREFIX = "/update/v2/sponsor/";
 const SPONSOR_PACKAGE_KEY_PREFIX = "update/v2/packages/";
 const SUPPORTER_ACTIVATE_PATH = "/supporter/v1/activate";
 const SUPPORTER_DEACTIVATE_PATH = "/supporter/v1/deactivate";
+const SUPPORTER_QQ_JOIN_CODE_PATH = "/supporter/v1/qq-join-code";
+const SUPPORTER_QQ_BOT_RESERVE_PATH = "/supporter/v1/qq-bot/reserve";
+const SUPPORTER_QQ_BOT_COMMIT_PATH = "/supporter/v1/qq-bot/commit";
+const SUPPORTER_QQ_BOT_RELEASE_PATH = "/supporter/v1/qq-bot/release";
+const SUPPORTER_QQ_BOT_MEMBER_STATUS_PATH = "/supporter/v1/qq-bot/member-status";
+const SUPPORTER_QQ_BOT_ADMIN_LOOKUP_PATH = "/supporter/v1/qq-bot/admin/lookup";
+const SUPPORTER_QQ_BOT_ADMIN_REBIND_PATH = "/supporter/v1/qq-bot/admin/rebind";
+const SUPPORTER_QQ_BOT_ADMIN_REVOKED_PATH = "/supporter/v1/qq-bot/admin/revoke";
+const SUPPORTER_CLAIM_VAULT_PUT_PATH = "/supporter/v1/claim-vault/put";
+const SUPPORTER_CLAIM_VAULT_FETCH_PATH = "/supporter/v1/claim-vault/fetch";
+const SUPPORTER_CLAIM_VAULT_KEY_PREFIX = "meta/supporter-claim-vault/v1/";
+const DEFAULT_CLAIM_VAULT_FETCH_IP_HOUR_LIMIT = 20;
+const SUPPORTER_TOKEN_LEAK_RE = /MF-SUP1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const DEFAULT_QQ_VIP_GROUP_ID = "1141321904";
+const DEFAULT_QQ_VIP_GROUP_NAME = "my finder VIP";
+const DEFAULT_QQ_VIP_ISSUE_IP_HOUR_LIMIT = 20;
+const DEFAULT_QQ_VIP_ISSUE_TOKEN_HOUR_LIMIT = 10;
 const SUPPORTER_BINDING_KEY_PREFIX = "meta/supporter-bindings/v1/";
 const SUPPORTER_BINDING_CAS_RETRIES = 5;
 const SUPPORTER_LEASE_PREFIX = "MF-LEASE1.";
@@ -740,7 +764,7 @@ async function verifySupporterHeader(rawHeader, getCryptoKey, revoked, options =
   if (requireDirectTier && !SPONSOR_ELIGIBLE_TIERS.has(tier)) {
     return { ok: false, status: 403, code: "tier_required" };
   }
-  return { ok: true, tier, tokenHash, maxDevices, tokenId, keyId };
+  return { ok: true, tier, nick, tokenHash, maxDevices, tokenId, keyId };
 }
 
 /**
@@ -781,9 +805,21 @@ export function createHandler({
   sponsorCoffeeHourLimit = DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT,
   sponsorFounderHourLimit = DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT,
   sponsorAddressHourLimit = DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT,
+  qqVipStore = null,
+  qqBotVerifySecret = null,
+  qqVipGroupId = DEFAULT_QQ_VIP_GROUP_ID,
+  qqVipGroupName = DEFAULT_QQ_VIP_GROUP_NAME,
+  qqVipCodeTtlSeconds = DEFAULT_QQ_VIP_CODE_TTL_SECONDS,
 } = {}) {
   if (typeof token === "string") token = token.trim();
   if (typeof feishuWebhookSecret === "string") feishuWebhookSecret = feishuWebhookSecret.trim();
+  if (typeof qqBotVerifySecret === "string") qqBotVerifySecret = qqBotVerifySecret.trim();
+  const normalizedQqVipGroupId = typeof qqVipGroupId === "string" && qqVipGroupId.trim()
+    ? qqVipGroupId.trim() : DEFAULT_QQ_VIP_GROUP_ID;
+  const normalizedQqVipGroupName = typeof qqVipGroupName === "string" && qqVipGroupName.trim()
+    ? qqVipGroupName.trim() : DEFAULT_QQ_VIP_GROUP_NAME;
+  const normalizedQqVipCodeTtlSeconds = Number.isSafeInteger(qqVipCodeTtlSeconds) && qqVipCodeTtlSeconds >= 60 && qqVipCodeTtlSeconds <= 86400
+    ? qqVipCodeTtlSeconds : DEFAULT_QQ_VIP_CODE_TTL_SECONDS;
   const normalizedAddressCreateLimit = normalizeNonNegativeLimit(addressCreateLimit, 3);
   const normalizedGlobalHourLimit = normalizeNonNegativeLimit(globalHourLimit, 20);
   const normalizedGlobalDayLimit = normalizeNonNegativeLimit(globalDayLimit, 200);
@@ -872,6 +908,9 @@ export function createHandler({
   const reserveSupporterActivateToken = slidingQuota(DEFAULT_SUPPORTER_ACTIVATE_TOKEN_HOUR_LIMIT, HOUR);
   const reserveSupporterDeactivateIp = slidingQuota(DEFAULT_SUPPORTER_DEACTIVATE_IP_HOUR_LIMIT, HOUR);
   const reserveSupporterDeactivateToken = slidingQuota(DEFAULT_SUPPORTER_DEACTIVATE_TOKEN_HOUR_LIMIT, HOUR);
+  const reserveQqVipIssueIp = slidingQuota(DEFAULT_QQ_VIP_ISSUE_IP_HOUR_LIMIT, HOUR);
+  const reserveQqVipIssueToken = slidingQuota(DEFAULT_QQ_VIP_ISSUE_TOKEN_HOUR_LIMIT, HOUR);
+  const reserveClaimVaultFetchIp = slidingQuota(DEFAULT_CLAIM_VAULT_FETCH_IP_HOUR_LIMIT, HOUR);
   let pausedUntil = 0;
   let latestRateLimit = null;
   // The creation quota stores only address hashes, success timestamps and pending counts.
@@ -1174,6 +1213,9 @@ export function createHandler({
       if (text.includes("myfinder-canonical:")) {
         text = stripCanonicalLines(text);
         if (!text.trim()) continue;
+      }
+      if (text.includes("MF-SUP1.")) {
+        text = text.replace(SUPPORTER_TOKEN_LEAK_RE, "[感谢码已隐藏，请回客户端「我的反馈」点击一键领取]");
       }
       const id = commentId(comment, stage);
       commentTime(comment.created_at, stage);
@@ -2219,6 +2261,393 @@ export function createHandler({
     return error(503, "contention", { "Cache-Control": "no-store" });
   }
 
+  async function readBoundedJsonObject(request, expectedFields, maxBytes = SUPPORTER_ACTIVATION_MAX_BODY_BYTES) {
+    const length = request.headers.get("content-length");
+    if (length !== null) {
+      if (!/^\d+$/.test(length)) return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+      if (Number(length) > maxBytes) {
+        return { failure: error(413, "too_large", { "Cache-Control": "no-store" }) };
+      }
+    }
+    const type = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (type !== "application/json" || !request.body) {
+      return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+    }
+    const reader = request.body.getReader();
+    const chunks = [];
+    let size = 0;
+    let payload;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) {
+          void reader.cancel().catch(() => {});
+          return { failure: error(413, "too_large", { "Cache-Control": "no-store" }) };
+        }
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+    } finally {
+      reader.releaseLock();
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)
+        || Object.keys(payload).length !== expectedFields.length
+        || !expectedFields.every((k) => Object.hasOwn(payload, k))) {
+      return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+    }
+    return { payload };
+  }
+
+  async function handleSupporterQqJoinCode(request, info, context = {}) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    const store = context?.qqVipStore || qqVipStore;
+    if (!store || typeof store.issueJoinCode !== "function") {
+      return error(503, "qq_vip_unavailable", { "Cache-Control": "no-store" });
+    }
+    const addrKey = await hashAddress(info);
+    const at = now();
+    const ipRes = reserveQqVipIssueIp(addrKey, at);
+    if (ipRes.retry) return error(429, "rate_limited", { "Retry-After": String(ipRes.retry), "Cache-Control": "no-store" });
+
+    const { payload, failure } = await readBoundedJsonObject(request, ["schema", "token", "deviceId", "qqNumber"]);
+    if (failure) { ipRes.release(); return failure; }
+    if (payload.schema !== 1 || typeof payload.token !== "string" || typeof payload.deviceId !== "string" || typeof payload.qqNumber !== "string") {
+      ipRes.release();
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    const qqNumber = payload.qqNumber.trim();
+    if (!QQ_NUMBER_RE.test(qqNumber)) {
+      ipRes.release();
+      return error(400, "invalid_qq", { "Cache-Control": "no-store" });
+    }
+    const auth = await verifySupporterHeader(payload.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    if (!auth.ok) {
+      return error(auth.status, auth.code, { "Cache-Control": "no-store" });
+    }
+    const tokRes = reserveQqVipIssueToken(auth.tokenHash, at);
+    if (tokRes.retry) return error(429, "rate_limited", { "Retry-After": String(tokRes.retry), "Cache-Control": "no-store" });
+
+    if (auth.maxDevices > 0) {
+      const deviceId = payload.deviceId.trim().toLowerCase();
+      if (!DEVICE_ID_RE.test(deviceId)) {
+        return error(403, "device_not_bound", { "Cache-Control": "no-store" });
+      }
+      const binding = await readSupporterBinding(auth.tokenHash);
+      if (!binding.exists || !binding.devices.some((d) => d.deviceId === deviceId)) {
+        return error(403, "device_not_bound", { "Cache-Control": "no-store" });
+      }
+    }
+
+    const entitlementId = resolveEntitlementId({ tokenId: auth.tokenId, tokenHash: auth.tokenHash });
+    let result;
+    try {
+      result = await store.issueJoinCode({
+        entitlementId,
+        tokenHash: auth.tokenHash,
+        qqNumber,
+        nick: auth.nick,
+        tier: auth.tier,
+        ttlSeconds: normalizedQqVipCodeTtlSeconds,
+      });
+    } catch {
+      throw new RelayError("qq_vip_issue", 503, "storage");
+    }
+    if (!result || !result.ok) {
+      const st = Number.isInteger(result?.status) ? result.status : 503;
+      const body = { error: result?.code || "qq_vip_unavailable" };
+      if (result?.maskedQq) body.maskedQq = result.maskedQq;
+      return json(st, body, { "Cache-Control": "no-store" });
+    }
+    return json(200, {
+      schema: 1,
+      groupId: normalizedQqVipGroupId,
+      groupName: normalizedQqVipGroupName,
+      joinCode: result.joinCode,
+      qqNumber: result.qqNumber,
+      tier: result.tier,
+      tierLabel: result.tierLabel,
+      nick: result.nick,
+      expiresAt: result.expiresAt,
+      ttlSeconds: result.ttlSeconds,
+      alreadyBound: Boolean(result.alreadyBound),
+      reboundBeforeJoin: Boolean(result.reboundBeforeJoin),
+    }, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterQqBotOp(request, op, context = {}) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    const store = context?.qqVipStore || qqVipStore;
+    if (!store) {
+      return error(503, "qq_vip_unavailable", { "Cache-Control": "no-store" });
+    }
+    const fields = op === "release"
+      ? ["schema", "groupId", "code", "qqNumber", "flag", "reason"]
+      : ["schema", "groupId", "code", "qqNumber", "flag"];
+    const { payload, failure } = await readBoundedJsonObject(request, fields, 2048);
+    if (failure) return failure;
+    if (payload.schema !== 1
+        || String(payload.groupId || "").trim() !== normalizedQqVipGroupId
+        || typeof payload.code !== "string"
+        || typeof payload.qqNumber !== "string"
+        || typeof payload.flag !== "string"
+        || (op === "release" && typeof payload.reason !== "string")) {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    const code = payload.code.trim().toUpperCase();
+    const qqNumber = payload.qqNumber.trim();
+    const flag = payload.flag.trim();
+    if (!QQ_JOIN_CODE_RE.test(code) || !QQ_NUMBER_RE.test(qqNumber) || !flag || flag.length > 128) {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+
+    let result;
+    try {
+      if (op === "reserve") {
+        result = await store.reserveJoinCode({
+          code,
+          qqNumber,
+          flag,
+          revokedHashes: {
+            fullSet: Array.from(revokedHashes.fullSet),
+            prefixSet: Array.from(revokedHashes.prefixSet),
+          },
+        });
+      } else if (op === "commit") {
+        result = await store.commitJoinCode({ code, qqNumber, flag });
+      } else {
+        result = await store.releaseJoinCode({ code, qqNumber, flag, reason: payload.reason });
+      }
+    } catch {
+      throw new RelayError(`qq_vip_${op}`, 503, "storage");
+    }
+    if (!result || !result.ok) {
+      const body = { error: result?.code || "qq_vip_unavailable" };
+      if (Array.isArray(result?.candidates)) body.candidates = result.candidates;
+      if (result?.maskedQq) body.maskedQq = result.maskedQq;
+      return json(Number.isInteger(result?.status) ? result.status : 503, body, { "Cache-Control": "no-store" });
+    }
+    return json(200, result, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterQqBotAdmin(request, op, context = {}) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    const store = context?.qqVipStore || qqVipStore;
+    if (!store) {
+      return error(503, "qq_vip_unavailable", { "Cache-Control": "no-store" });
+    }
+    const fields = op === "lookup"
+      ? ["schema", "groupId", "query"]
+      : op === "rebind"
+        ? ["schema", "groupId", "entitlementId", "oldQqNumber", "newQqNumber"]
+        : ["schema", "groupId", "entitlementId", "qqNumber", "reason"];
+    const { payload, failure } = await readBoundedJsonObject(request, fields, 2048);
+    if (failure) return failure;
+    if (payload.schema !== 1 || String(payload.groupId || "").trim() !== normalizedQqVipGroupId) {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+
+    let result;
+    try {
+      if (op === "lookup") {
+        if (typeof payload.query !== "string" || !payload.query.trim()) {
+          return error(400, "invalid", { "Cache-Control": "no-store" });
+        }
+        result = await store.adminLookup({ query: payload.query });
+      } else if (op === "rebind") {
+        if (typeof payload.entitlementId !== "string" || typeof payload.oldQqNumber !== "string" || typeof payload.newQqNumber !== "string") {
+          return error(400, "invalid", { "Cache-Control": "no-store" });
+        }
+        if (!payload.entitlementId.trim() && !payload.oldQqNumber.trim()) {
+          return error(400, "invalid", { "Cache-Control": "no-store" });
+        }
+        result = await store.adminRebind({
+          entitlementId: payload.entitlementId,
+          oldQqNumber: payload.oldQqNumber,
+          newQqNumber: payload.newQqNumber,
+        });
+      } else {
+        if (typeof payload.entitlementId !== "string" || typeof payload.qqNumber !== "string" || typeof payload.reason !== "string") {
+          return error(400, "invalid", { "Cache-Control": "no-store" });
+        }
+        if (!payload.entitlementId.trim() && !payload.qqNumber.trim()) {
+          return error(400, "invalid", { "Cache-Control": "no-store" });
+        }
+        result = await store.adminRevoke({
+          entitlementId: payload.entitlementId,
+          qqNumber: payload.qqNumber,
+          reason: payload.reason,
+        });
+      }
+    } catch {
+      throw new RelayError(`qq_vip_admin_${op}`, 503, "storage");
+    }
+    if (!result || !result.ok) {
+      const body = { error: result?.code || "qq_vip_unavailable" };
+      if (Array.isArray(result?.candidates)) body.candidates = result.candidates;
+      if (result?.maskedQq) body.maskedQq = result.maskedQq;
+      return json(Number.isInteger(result?.status) ? result.status : 503, body, { "Cache-Control": "no-store" });
+    }
+    return json(200, result, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterQqBotMemberStatus(request, context = {}) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    const store = context?.qqVipStore || qqVipStore;
+    if (!store || typeof store.getMemberStatus !== "function") {
+      return error(503, "qq_vip_unavailable", { "Cache-Control": "no-store" });
+    }
+    const { payload, failure } = await readBoundedJsonObject(request, ["schema", "groupId", "qqNumber"], 2048);
+    if (failure) return failure;
+    if (payload.schema !== 1
+        || String(payload.groupId || "").trim() !== normalizedQqVipGroupId
+        || typeof payload.qqNumber !== "string"
+        || !QQ_NUMBER_RE.test(payload.qqNumber.trim())) {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    let result;
+    try {
+      result = await store.getMemberStatus({
+        qqNumber: payload.qqNumber.trim(),
+        revokedHashes: {
+          fullSet: Array.from(revokedHashes.fullSet),
+          prefixSet: Array.from(revokedHashes.prefixSet),
+        },
+      });
+    } catch {
+      throw new RelayError("qq_vip_member_status", 503, "storage");
+    }
+    if (!result || !result.ok) {
+      return json(Number.isInteger(result?.status) ? result.status : 503, { error: result?.code || "qq_vip_unavailable" }, { "Cache-Control": "no-store" });
+    }
+    return json(200, result, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterClaimVaultPut(request) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.put !== "function") {
+      return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+    }
+    const { payload, failure } = await readBoundedJsonObject(request, ["schema", "number", "replyHash", "token", "tier", "nick"], 4096);
+    if (failure) return failure;
+    if (payload.schema !== 1
+        || !positiveInteger(payload.number)
+        || typeof payload.replyHash !== "string"
+        || !/^[0-9a-f]{64}$/.test(payload.replyHash.trim().toLowerCase())
+        || typeof payload.token !== "string"
+        || typeof payload.tier !== "string"
+        || typeof payload.nick !== "string") {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    const auth = await verifySupporterHeader(payload.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    if (!auth.ok) {
+      return error(auth.status, auth.code, { "Cache-Control": "no-store" });
+    }
+    const vaultKey = `${SUPPORTER_CLAIM_VAULT_KEY_PREFIX}${payload.number}.json`;
+    const record = JSON.stringify({
+      schema: 1,
+      number: payload.number,
+      replyHash: payload.replyHash.trim().toLowerCase(),
+      token: payload.token.replace(/\s+/g, ""),
+      tier: auth.tier,
+      nick: auth.nick,
+      storedAt: new Date(now()).toISOString(),
+    });
+    try {
+      await effectiveUpdateStore.put(vaultKey, new TextEncoder().encode(record), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+    } catch {
+      throw new RelayError("claim_vault_put", 503, "storage");
+    }
+    return json(200, { ok: true, number: payload.number, tier: auth.tier }, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterClaimVaultFetch(request, info) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function") {
+      return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+    }
+    const addrKey = await hashAddress(info);
+    const ipRes = reserveClaimVaultFetchIp(addrKey, now());
+    if (ipRes.retry) return error(429, "rate_limited", { "Retry-After": String(ipRes.retry), "Cache-Control": "no-store" });
+    const { payload, failure } = await readBoundedJsonObject(request, ["schema", "number", "replyKey"], 1024);
+    if (failure) { ipRes.release(); return failure; }
+    if (payload.schema !== 1 || !positiveInteger(payload.number) || !validReplyKey(payload.replyKey)) {
+      ipRes.release();
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    const vaultKey = `${SUPPORTER_CLAIM_VAULT_KEY_PREFIX}${payload.number}.json`;
+    let obj;
+    try {
+      obj = await effectiveUpdateStore.get(vaultKey);
+    } catch {
+      throw new RelayError("claim_vault_get", 503, "storage");
+    }
+    if (!obj) {
+      return error(404, "not_found", { "Cache-Control": "no-store" });
+    }
+    let rec;
+    try {
+      rec = typeof obj.json === "function" ? await obj.json() : JSON.parse(await obj.text());
+    } catch {
+      return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+    }
+    if (!rec || typeof rec.replyHash !== "string" || typeof rec.token !== "string"
+        || !await equalHash(rec.replyHash, await replyHash(payload.replyKey))) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    const auth = await verifySupporterHeader(rec.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    if (!auth.ok) {
+      return error(auth.status, auth.code, { "Cache-Control": "no-store" });
+    }
+    return json(200, {
+      schema: 1,
+      number: payload.number,
+      token: rec.token,
+      tier: auth.tier,
+      nick: auth.nick,
+    }, { "Cache-Control": "no-store" });
+  }
+
   async function supplement(payload, info, requestUrl) {
     const key = await hashAddress(info);
     const attempt = reserveSupplementAttempt(key, now());
@@ -2321,6 +2750,36 @@ export function createHandler({
       }
       if (path === SUPPORTER_DEACTIVATE_PATH) {
         return await handleSupporterDeactivate(request, info);
+      }
+      if (path === SUPPORTER_QQ_JOIN_CODE_PATH) {
+        return await handleSupporterQqJoinCode(request, info, context);
+      }
+      if (path === SUPPORTER_QQ_BOT_RESERVE_PATH) {
+        return await handleSupporterQqBotOp(request, "reserve", context);
+      }
+      if (path === SUPPORTER_QQ_BOT_COMMIT_PATH) {
+        return await handleSupporterQqBotOp(request, "commit", context);
+      }
+      if (path === SUPPORTER_QQ_BOT_RELEASE_PATH) {
+        return await handleSupporterQqBotOp(request, "release", context);
+      }
+      if (path === SUPPORTER_QQ_BOT_MEMBER_STATUS_PATH) {
+        return await handleSupporterQqBotMemberStatus(request, context);
+      }
+      if (path === SUPPORTER_QQ_BOT_ADMIN_LOOKUP_PATH) {
+        return await handleSupporterQqBotAdmin(request, "lookup", context);
+      }
+      if (path === SUPPORTER_QQ_BOT_ADMIN_REBIND_PATH) {
+        return await handleSupporterQqBotAdmin(request, "rebind", context);
+      }
+      if (path === SUPPORTER_QQ_BOT_ADMIN_REVOKED_PATH) {
+        return await handleSupporterQqBotAdmin(request, "revoke", context);
+      }
+      if (path === SUPPORTER_CLAIM_VAULT_PUT_PATH) {
+        return await handleSupporterClaimVaultPut(request);
+      }
+      if (path === SUPPORTER_CLAIM_VAULT_FETCH_PATH) {
+        return await handleSupporterClaimVaultFetch(request, info);
       }
       if (path === "/health") {
         return request.method === "GET" ? json(200, { ok: true }) : error(405, "invalid", { Allow: "GET" });

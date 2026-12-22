@@ -148,3 +148,33 @@ test("Cloudflare Pages proxy forwards /update/v2/ routes to RELAY service and bl
   assert.equal(unknownRes.status, 404);
   assert.deepEqual(await unknownRes.json(), { error: "invalid" });
 });
+
+test("Cloudflare entry acquires a fresh DurableObjectStub per request without cross-request caching", async () => {
+  let getCalls = 0;
+  const makeEnv = () => ({
+    QQ_BOT_VERIFY_SECRET: "s".repeat(64),
+    QQ_VIP_GROUP_ID: "1141321904",
+    QQ_VIP_REGISTRY: {
+      idFromName(name) { return name; },
+      get() {
+        getCalls++;
+        const callId = getCalls;
+        return {
+          async fetch() {
+            return Response.json({ ok: true, status: 200, items: [{ callId }] });
+          },
+        };
+      },
+    },
+  });
+  const req = () => new Request("https://fb.ugnas.cc/supporter/v1/qq-bot/admin/lookup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${"s".repeat(64)}` },
+    body: JSON.stringify({ schema: 1, groupId: "1141321904", query: "test" }),
+  });
+  const r1 = await (await worker.fetch(req(), makeEnv())).json();
+  const r2 = await (await worker.fetch(req(), makeEnv())).json();
+  assert.equal(getCalls, 2);
+  assert.equal(r1.items[0].callId, 1);
+  assert.equal(r2.items[0].callId, 2);
+});

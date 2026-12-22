@@ -1,12 +1,40 @@
 // Cloudflare Workers entry for the MyFinder feedback relay.
 import { createHandler } from "./handler.js";
+export { QqVipRegistry } from "./qq_vip_do.js";
 
 let handler = null;
 let configKey = "";
 let handlerToken;
 let handlerLeaseJwk;
+let handlerQqBotSecret;
 let handlerImageStore;
 let handlerUpdateStore;
+
+function createDoQqVipStore(namespace, groupId) {
+  if (!namespace || typeof namespace.idFromName !== "function" || typeof namespace.get !== "function") {
+    return null;
+  }
+  async function callOp(op, args) {
+    // 每次请求动态获取 DurableObjectStub，严禁跨请求复用 I/O 对象，避免偶发 502。
+    const stub = namespace.get(namespace.idFromName(`group:${groupId}`));
+    const resp = await stub.fetch(`https://qq-vip-registry.internal/op/${op}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(args),
+    });
+    return await resp.json();
+  }
+  return {
+    issueJoinCode: (args) => callOp("issue", args),
+    reserveJoinCode: (args) => callOp("reserve", args),
+    commitJoinCode: (args) => callOp("commit", args),
+    releaseJoinCode: (args) => callOp("release", args),
+    getMemberStatus: (args) => callOp("member_status", args),
+    adminLookup: (args) => callOp("admin_lookup", args),
+    adminRebind: (args) => callOp("admin_rebind", args),
+    adminRevoke: (args) => callOp("admin_revoke", args),
+  };
+}
 
 function parseEnvNonNegativeInt(raw) {
   if (raw === undefined || raw === null || raw === "") return undefined;
@@ -42,6 +70,14 @@ export default {
     const sponsorCoffeeHourLimit = parseEnvNonNegativeInt(env.SPONSOR_COFFEE_HOUR_LIMIT);
     const sponsorFounderHourLimit = parseEnvNonNegativeInt(env.SPONSOR_FOUNDER_HOUR_LIMIT);
     const sponsorAddressHourLimit = parseEnvNonNegativeInt(env.SPONSOR_ADDRESS_HOUR_LIMIT);
+    const qqBotVerifySecret = typeof env.QQ_BOT_VERIFY_SECRET === "string"
+      ? env.QQ_BOT_VERIFY_SECRET.trim() : "";
+    const qqVipGroupId = typeof env.QQ_VIP_GROUP_ID === "string" && env.QQ_VIP_GROUP_ID.trim()
+      ? env.QQ_VIP_GROUP_ID.trim() : "1141321904";
+    const qqVipGroupName = typeof env.QQ_VIP_GROUP_NAME === "string" && env.QQ_VIP_GROUP_NAME.trim()
+      ? env.QQ_VIP_GROUP_NAME.trim() : "my finder VIP";
+    const qqVipCodeTtlSeconds = parseEnvNonNegativeInt(env.QQ_VIP_CODE_TTL_SECONDS);
+    const qqVipNamespace = env.QQ_VIP_REGISTRY || null;
     const imageCache = typeof globalThis.caches !== "undefined" && globalThis.caches?.default
       ? globalThis.caches.default : null;
     const key = [
@@ -68,9 +104,13 @@ export default {
       sponsorCoffeeHourLimit ?? "",
       sponsorFounderHourLimit ?? "",
       sponsorAddressHourLimit ?? "",
+      qqBotVerifySecret ? "qb" : "-",
+      qqVipGroupId,
+      qqVipGroupName,
+      qqVipCodeTtlSeconds ?? "",
       imageCache ? "c" : "-",
     ].join("|");
-    if (!handler || key !== configKey || token !== handlerToken || supporterLeasePrivateJwk !== handlerLeaseJwk || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
+    if (!handler || key !== configKey || token !== handlerToken || supporterLeasePrivateJwk !== handlerLeaseJwk || qqBotVerifySecret !== handlerQqBotSecret || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
       handler = createHandler({
         token,
         repo: env.FEEDBACK_REPO || undefined,
@@ -81,6 +121,10 @@ export default {
         imagesDisabled,
         imageCache,
         updateStore,
+        qqBotVerifySecret,
+        qqVipGroupId,
+        qqVipGroupName,
+        ...(qqVipCodeTtlSeconds === undefined ? {} : { qqVipCodeTtlSeconds }),
         ...(addressCreateLimit === undefined ? {} : { addressCreateLimit }),
         ...(globalHourLimit === undefined ? {} : { globalHourLimit }),
         ...(globalDayLimit === undefined ? {} : { globalDayLimit }),
@@ -100,10 +144,12 @@ export default {
       configKey = key;
       handlerToken = token;
       handlerLeaseJwk = supporterLeasePrivateJwk;
+      handlerQqBotSecret = qqBotVerifySecret;
       handlerImageStore = imageStore;
       handlerUpdateStore = updateStore;
     }
     const waitUntil = ctx && typeof ctx.waitUntil === "function" ? (promise) => ctx.waitUntil(promise) : null;
-    return handler(request, request.headers.get("CF-Connecting-IP") || undefined, { waitUntil });
+    const qqVipStore = createDoQqVipStore(qqVipNamespace, qqVipGroupId);
+    return handler(request, request.headers.get("CF-Connecting-IP") || undefined, { waitUntil, qqVipStore });
   },
 };

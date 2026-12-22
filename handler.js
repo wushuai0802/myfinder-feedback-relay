@@ -66,9 +66,9 @@ const SPONSOR_MAX_SIG_BYTES = 1024;
 const SPONSOR_MAX_PACKAGE_BYTES = 100 * 1024 * 1024;
 const SPONSOR_MAX_SUMS_BYTES = 262144;
 const SPONSOR_MAX_SUMS_SIG_BYTES = 16384;
-const DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT = 8;
-const DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT = 16;
-const DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT = 24;
+const DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT = 30;
+const DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT = 60;
+const DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT = 80;
 const SPONSOR_VERSION_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?$/;
 const DEFAULT_SUPPORTER_PUBLIC_JWK = Object.freeze({
   kty: "RSA",
@@ -1652,6 +1652,53 @@ export function createHandler({
     return response;
   }
 
+  function resolvePackageEtag(obj, totalSize) {
+    if (obj && typeof obj.httpEtag === "string" && obj.httpEtag) return obj.httpEtag;
+    if (obj && typeof obj.etag === "string" && obj.etag) return `"${obj.etag.replace(/^"+|"+$/g, "")}"`;
+    if (Number.isSafeInteger(totalSize) && totalSize >= 0) return `"sz-${totalSize}"`;
+    return null;
+  }
+
+  function matchesIfRange(ifRangeHeader, etag) {
+    if (!ifRangeHeader) return true;
+    const raw = ifRangeHeader.trim();
+    if (!raw || !etag) return false;
+    const norm = (v) => v.trim().replace(/^W\//i, "");
+    return norm(raw) === norm(etag);
+  }
+
+  function parseSingleByteRange(rangeHeader, totalSize) {
+    if (!rangeHeader || !Number.isSafeInteger(totalSize) || totalSize <= 0) return null;
+    const trimmed = rangeHeader.trim();
+    if (!/^bytes=/i.test(trimmed)) return null;
+    const spec = trimmed.slice(6).trim();
+    // Multi-range requests fall back to full 200 per RFC 7233 fallback compatibility.
+    if (!spec || spec.includes(",")) return null;
+    const dash = spec.indexOf("-");
+    if (dash < 0) return { unsatisfiable: true };
+    const startPart = spec.slice(0, dash).trim();
+    const endPart = spec.slice(dash + 1).trim();
+    if (startPart === "" && endPart === "") return { unsatisfiable: true };
+    if (startPart === "") {
+      if (!/^\d+$/.test(endPart)) return { unsatisfiable: true };
+      const suffix = Number(endPart);
+      if (!Number.isSafeInteger(suffix) || suffix <= 0) return { unsatisfiable: true };
+      const length = Math.min(suffix, totalSize);
+      return { start: totalSize - length, end: totalSize - 1, length };
+    }
+    if (!/^\d+$/.test(startPart)) return { unsatisfiable: true };
+    const start = Number(startPart);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) return { unsatisfiable: true };
+    let end = totalSize - 1;
+    if (endPart !== "") {
+      if (!/^\d+$/.test(endPart)) return { unsatisfiable: true };
+      const parsedEnd = Number(endPart);
+      if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) return { unsatisfiable: true };
+      end = Math.min(parsedEnd, totalSize - 1);
+    }
+    return { start, end, length: end - start + 1 };
+  }
+
   async function serveSponsorPackage(request, info, rawRest) {
     const respond = (res) => devicePackResponse(res, request.method);
     const spec = parseSponsorPackagePath(rawRest);
@@ -1696,6 +1743,75 @@ export function createHandler({
       }));
     }
 
+    const rangeHeader = request.method === "GET" ? request.headers.get("range") : null;
+    if (rangeHeader && typeof effectiveUpdateStore.head === "function") {
+      let meta;
+      try {
+        meta = await effectiveUpdateStore.head(spec.r2Key);
+      } catch {
+        tokenReservation.release();
+        addressReservation.release();
+        throw new RelayError("sponsor_package", 0, "storage");
+      }
+      if (!meta) {
+        return respond(error(404, "invalid", {
+          "Cache-Control": "no-store",
+          Vary: "X-MyFinder-Supporter",
+        }));
+      }
+      if (Number.isSafeInteger(meta.size) && meta.size > spec.maxBytes) {
+        throw new RelayError("sponsor_package", 0, "too_large");
+      }
+      const totalSize = Number.isSafeInteger(meta.size) && meta.size >= 0 ? meta.size : -1;
+      const metaEtag = resolvePackageEtag(meta, totalSize);
+      const ifRange = request.headers.get("if-range");
+      if (totalSize > 0 && matchesIfRange(ifRange, metaEtag)) {
+        const parsedRange = parseSingleByteRange(rangeHeader, totalSize);
+        if (parsedRange && parsedRange.unsatisfiable) {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              "Content-Range": `bytes */${totalSize}`,
+              "Accept-Ranges": "bytes",
+              "Cache-Control": "private, no-store",
+              Vary: "X-MyFinder-Supporter",
+              "X-Content-Type-Options": "nosniff",
+              ...(metaEtag ? { ETag: metaEtag } : {}),
+            },
+          });
+        }
+        if (parsedRange) {
+          let partial;
+          try {
+            partial = await effectiveUpdateStore.get(spec.r2Key, {
+              range: { offset: parsedRange.start, length: parsedRange.length },
+            });
+          } catch {
+            tokenReservation.release();
+            addressReservation.release();
+            throw new RelayError("sponsor_package", 0, "storage");
+          }
+          if (!partial || partial.body === undefined || partial.body === null) {
+            return error(404, "invalid", { "Cache-Control": "no-store", Vary: "X-MyFinder-Supporter" });
+          }
+          const partialEtag = resolvePackageEtag(partial, totalSize) || metaEtag;
+          const partialHeaders = {
+            "Content-Type": spec.contentType,
+            "Cache-Control": "private, no-store",
+            Vary: "X-MyFinder-Supporter",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`,
+            "Content-Length": String(parsedRange.length),
+            ...(partialEtag ? { ETag: partialEtag } : {}),
+            ...(spec.attachment ? { "Content-Disposition": `attachment; filename="${spec.filename}"` } : {}),
+          };
+          return new Response(partial.body, { status: 206, headers: partialHeaders });
+        }
+      }
+    }
+
     let object;
     try {
       object = request.method === "HEAD" && typeof effectiveUpdateStore.head === "function"
@@ -1717,12 +1833,15 @@ export function createHandler({
       throw new RelayError("sponsor_package", 0, "too_large");
     }
 
+    const etag = resolvePackageEtag(object, object.size);
     const headers = {
       "Content-Type": spec.contentType,
       "Cache-Control": "private, no-store",
       Vary: "X-MyFinder-Supporter",
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Accept-Ranges": "bytes",
+      ...(etag ? { ETag: etag } : {}),
       ...(Number.isSafeInteger(object.size) && object.size >= 0 ? { "Content-Length": String(object.size) } : {}),
       ...(spec.attachment ? { "Content-Disposition": `attachment; filename="${spec.filename}"` } : {}),
     };

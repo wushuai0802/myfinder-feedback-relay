@@ -38,31 +38,37 @@ function fakePackageR2({ failGet = false } = {}) {
   return {
     get getCount() { return gets; },
     get headCount() { return heads; },
-    seed(key, bytes, { size = bytes.byteLength, stream = false } = {}) {
-      objects.set(key, { bytes: new Uint8Array(bytes), size, stream });
+    seed(key, bytes, { size = bytes.byteLength, stream = false, httpEtag = null } = {}) {
+      const buf = new Uint8Array(bytes);
+      const etag = httpEtag || `"${createHash("sha256").update(buf).digest("hex").slice(0, 16)}"`;
+      objects.set(key, { bytes: buf, size, stream, httpEtag: etag });
     },
-    async get(key) {
+    async get(key, options) {
       gets++;
       if (failGet) throw new Error("simulated r2 failure");
       const entry = objects.get(key);
       if (!entry) return null;
+      let slice = entry.bytes;
+      if (options && options.range && Number.isSafeInteger(options.range.offset) && Number.isSafeInteger(options.range.length)) {
+        slice = entry.bytes.slice(options.range.offset, options.range.offset + options.range.length);
+      }
       const body = entry.stream
         ? new ReadableStream({
             start(controller) {
-              const mid = Math.floor(entry.bytes.byteLength / 2);
-              if (mid > 0) controller.enqueue(entry.bytes.slice(0, mid));
-              controller.enqueue(entry.bytes.slice(mid));
+              const mid = Math.floor(slice.byteLength / 2);
+              if (mid > 0) controller.enqueue(slice.slice(0, mid));
+              controller.enqueue(slice.slice(mid));
               controller.close();
             },
           })
-        : new Uint8Array(entry.bytes);
-      return { body, size: entry.size };
+        : new Uint8Array(slice);
+      return { body, size: entry.size, httpEtag: entry.httpEtag };
     },
     async head(key) {
       heads++;
       const entry = objects.get(key);
       if (!entry) return null;
-      return { size: entry.size };
+      return { size: entry.size, httpEtag: entry.httpEtag };
     },
   };
 }
@@ -352,4 +358,73 @@ test("rejects non-canonical base64url trailing bits so revoked/rate-limited toke
   assert.equal(res.status, 401);
   assert.deepEqual(await res.json(), { error: "invalid_token" });
   assert.equal(store.getCount, 0);
+});
+
+test("supports RFC 7233 single byte Range resume, If-Range ETag guard, and 416", async () => {
+  const { privateKey, publicJwk } = await generateTestKeyPair();
+  const store = fakePackageR2();
+  const payload = Uint8Array.from({ length: 16 }, (_, i) => 0x41 + i);
+  const key = "update/v2/packages/2.0.2/myfinder-device-battery-v2.0.2-windows-x64.zip";
+  store.seed(key, payload, { stream: true, httpEtag: '"zip-v202-etag"' });
+
+  const handler = createHandler({
+    token: "",
+    disabled: true,
+    imagesDisabled: true,
+    updateStore: store,
+    supporterPublicJwk: publicJwk,
+    now: () => NOW,
+  });
+
+  const token = await signSupporterToken(privateKey, {
+    v: 1, app: "myfinder-device-battery", nick: "RangeTester", badge: "coffee", tier: "coffee",
+  });
+  const url = "https://fb.ugnas.cc/update/v2/sponsor/2.0.2/myfinder-device-battery-v2.0.2-windows-x64.zip";
+
+  // 1) Initial full GET advertises Accept-Ranges and ETag
+  const full = await handler(new Request(url, { headers: { "X-MyFinder-Supporter": token } }), ADDRESS);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get("accept-ranges"), "bytes");
+  assert.equal(full.headers.get("etag"), '"zip-v202-etag"');
+  assert.deepEqual(new Uint8Array(await full.arrayBuffer()), payload);
+
+  // 2) Two-part resume stitched together equals full payload
+  const part1 = await handler(new Request(url, {
+    headers: { "X-MyFinder-Supporter": token, Range: "bytes=0-5" },
+  }), ADDRESS);
+  assert.equal(part1.status, 206);
+  assert.equal(part1.headers.get("content-range"), "bytes 0-5/16");
+  assert.equal(part1.headers.get("content-length"), "6");
+  assert.equal(part1.headers.get("accept-ranges"), "bytes");
+  assert.equal(part1.headers.get("etag"), '"zip-v202-etag"');
+  const b1 = new Uint8Array(await part1.arrayBuffer());
+
+  const part2 = await handler(new Request(url, {
+    headers: { "X-MyFinder-Supporter": token, Range: "bytes=6-", "If-Range": '"zip-v202-etag"' },
+  }), ADDRESS);
+  assert.equal(part2.status, 206);
+  assert.equal(part2.headers.get("content-range"), "bytes 6-15/16");
+  assert.equal(part2.headers.get("content-length"), "10");
+  const b2 = new Uint8Array(await part2.arrayBuffer());
+
+  const stitched = new Uint8Array(b1.length + b2.length);
+  stitched.set(b1, 0);
+  stitched.set(b2, b1.length);
+  assert.deepEqual(stitched, payload);
+
+  // 3) Stale If-Range falls back to 200 full payload
+  const stale = await handler(new Request(url, {
+    headers: { "X-MyFinder-Supporter": token, Range: "bytes=6-", "If-Range": '"old-etag"' },
+  }), ADDRESS);
+  assert.equal(stale.status, 200);
+  assert.equal(stale.headers.get("content-range"), null);
+  assert.deepEqual(new Uint8Array(await stale.arrayBuffer()), payload);
+
+  // 4) Unsatisfiable Range returns 416 with bytes */total
+  const badRange = await handler(new Request(url, {
+    headers: { "X-MyFinder-Supporter": token, Range: "bytes=999-" },
+  }), ADDRESS);
+  assert.equal(badRange.status, 416);
+  assert.equal(badRange.headers.get("content-range"), "bytes */16");
+  assert.equal(badRange.headers.get("accept-ranges"), "bytes");
 });

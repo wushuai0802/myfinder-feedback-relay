@@ -4,6 +4,7 @@ import { createHandler } from "./handler.js";
 let handler = null;
 let configKey = "";
 let handlerToken;
+let handlerLeaseJwk;
 let handlerImageStore;
 let handlerUpdateStore;
 
@@ -35,6 +36,9 @@ export default {
     const imageOriginReadsPerDay = parseEnvNonNegativeInt(env.FEEDBACK_IMAGE_ORIGIN_READS_PER_DAY);
     const supporterRevokedHashes = typeof env.SUPPORTER_REVOKED_HASHES === "string"
       ? env.SUPPORTER_REVOKED_HASHES.trim() : "";
+    const supporterLeasePrivateJwk = typeof env.SUPPORTER_LEASE_PRIVATE_JWK === "string"
+      ? env.SUPPORTER_LEASE_PRIVATE_JWK.trim() : "";
+    const supporterUnbindCooldownDays = parseEnvNonNegativeInt(env.SUPPORTER_UNBIND_COOLDOWN_DAYS);
     const sponsorCoffeeHourLimit = parseEnvNonNegativeInt(env.SPONSOR_COFFEE_HOUR_LIMIT);
     const sponsorFounderHourLimit = parseEnvNonNegativeInt(env.SPONSOR_FOUNDER_HOUR_LIMIT);
     const sponsorAddressHourLimit = parseEnvNonNegativeInt(env.SPONSOR_ADDRESS_HOUR_LIMIT);
@@ -59,12 +63,14 @@ export default {
       imageOriginReadsPerMin ?? "",
       imageOriginReadsPerDay ?? "",
       supporterRevokedHashes,
+      supporterLeasePrivateJwk ? "lk" : "-",
+      supporterUnbindCooldownDays ?? "",
       sponsorCoffeeHourLimit ?? "",
       sponsorFounderHourLimit ?? "",
       sponsorAddressHourLimit ?? "",
       imageCache ? "c" : "-",
     ].join("|");
-    if (!handler || key !== configKey || token !== handlerToken || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
+    if (!handler || key !== configKey || token !== handlerToken || supporterLeasePrivateJwk !== handlerLeaseJwk || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
       handler = createHandler({
         token,
         repo: env.FEEDBACK_REPO || undefined,
@@ -85,12 +91,15 @@ export default {
         ...(imageOriginReadsPerMin === undefined ? {} : { imageOriginReadsPerMin }),
         ...(imageOriginReadsPerDay === undefined ? {} : { imageOriginReadsPerDay }),
         ...(supporterRevokedHashes ? { supporterRevokedHashes } : {}),
+        ...(supporterLeasePrivateJwk ? { supporterLeasePrivateJwk } : {}),
+        ...(supporterUnbindCooldownDays === undefined ? {} : { supporterUnbindCooldownDays }),
         ...(sponsorCoffeeHourLimit === undefined ? {} : { sponsorCoffeeHourLimit }),
         ...(sponsorFounderHourLimit === undefined ? {} : { sponsorFounderHourLimit }),
         ...(sponsorAddressHourLimit === undefined ? {} : { sponsorAddressHourLimit }),
       });
       configKey = key;
       handlerToken = token;
+      handlerLeaseJwk = supporterLeasePrivateJwk;
       handlerImageStore = imageStore;
       handlerUpdateStore = updateStore;
     }

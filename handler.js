@@ -57,6 +57,19 @@ const UPDATE_MANIFEST_FILES = Object.freeze({
 });
 const SPONSOR_UPDATE_PREFIX = "/update/v2/sponsor/";
 const SPONSOR_PACKAGE_KEY_PREFIX = "update/v2/packages/";
+const SUPPORTER_ACTIVATE_PATH = "/supporter/v1/activate";
+const SUPPORTER_DEACTIVATE_PATH = "/supporter/v1/deactivate";
+const SUPPORTER_BINDING_KEY_PREFIX = "meta/supporter-bindings/v1/";
+const SUPPORTER_BINDING_CAS_RETRIES = 5;
+const SUPPORTER_LEASE_PREFIX = "MF-LEASE1.";
+const SUPPORTER_LEASE_KEY_ID = "lease-2026";
+const SUPPORTER_ACTIVATION_MAX_BODY_BYTES = 4096;
+const DEFAULT_SUPPORTER_UNBIND_COOLDOWN_DAYS = 90;
+const DEFAULT_SUPPORTER_ACTIVATE_IP_HOUR_LIMIT = 30;
+const DEFAULT_SUPPORTER_ACTIVATE_TOKEN_HOUR_LIMIT = 20;
+const DEFAULT_SUPPORTER_DEACTIVATE_IP_HOUR_LIMIT = 20;
+const DEFAULT_SUPPORTER_DEACTIVATE_TOKEN_HOUR_LIMIT = 10;
+const DEVICE_ID_RE = /^[0-9a-f]{64}$/;
 const SPONSOR_TOKEN_PREFIX = "MF-SUP1.";
 const SPONSOR_APP_ID = "myfinder-device-battery";
 const SPONSOR_ELIGIBLE_TIERS = new Set(["coffee", "founder"]);
@@ -69,6 +82,7 @@ const SPONSOR_MAX_SUMS_SIG_BYTES = 16384;
 const DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT = 30;
 const DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT = 60;
 const DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT = 80;
+const SPONSOR_VARY_HEADER = "X-MyFinder-Supporter, X-MyFinder-Device";
 const SPONSOR_VERSION_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?$/;
 const DEFAULT_SUPPORTER_PUBLIC_JWK = Object.freeze({
   kty: "RSA",
@@ -76,6 +90,15 @@ const DEFAULT_SUPPORTER_PUBLIC_JWK = Object.freeze({
   e: "AQAB",
   alg: "RS256",
   ext: false,
+});
+const DEFAULT_SUPPORTER_SUB_PUBLIC_JWKS = Object.freeze({
+  "supporter-2026": Object.freeze({
+    kty: "RSA",
+    n: "2S3HRrjaB72S_MIa-nmXtn5c9DsaIQy488hjA6j93cgD1IOQ9hoRsnHgCe5K3xzxhyfgSlgkUGk82yuv-sYw_i4jFbv_HC8Nicw5DhMRRIZTk6Rhw-fSdS4N9O-kfNRANCHw5fW1LCxik1S1cJHyxmL65Z-ANJ_vAUStDTxHygleIqTSZ8l_2me8WT-ICa7n-56jUjTt4ucjYD7hXJdGN8pIVoXSqIIyeLgc3hMqZhbd6UA1KDBBKt-ELKyvZzrJR-Ma6-DpZ9iWaxadI6dl0jacRlA5odvI3mP-Ox0Yi0LazJrpimpMLG3lOZXTRGBes1Nl9C2Y5AqKJ8VeGSdstQ",
+    e: "AQAB",
+    alg: "RS256",
+    ext: false,
+  }),
 });
 const CATEGORIES = Object.freeze({
   device: "设备不识别",
@@ -559,6 +582,12 @@ function decodeBase64Url(segment, maxBytes) {
   return bytes;
 }
 
+function encodeBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
 async function sha256Hex(text) {
   const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -620,7 +649,8 @@ function isRevokedTokenHash(tokenHash, revoked) {
   return false;
 }
 
-async function verifySupporterHeader(rawHeader, getCryptoKey, revoked) {
+async function verifySupporterHeader(rawHeader, getCryptoKey, revoked, options = {}) {
+  const requireDirectTier = options.requireDirectTier !== false;
   if (typeof rawHeader !== "string" || !rawHeader.trim()) {
     return { ok: false, status: 401, code: "unauthorized" };
   }
@@ -659,9 +689,21 @@ async function verifySupporterHeader(rawHeader, getCryptoKey, revoked) {
   if (payload.v !== 1 || payload.app !== SPONSOR_APP_ID) {
     return { ok: false, status: 401, code: "invalid_token" };
   }
-  if (payload.key_id !== undefined && payload.key_id !== null && payload.key_id !== "" && payload.key_id !== "primary") {
+  const rawKeyId = payload.key_id;
+  if (rawKeyId !== undefined && rawKeyId !== null && typeof rawKeyId !== "string") {
     return { ok: false, status: 401, code: "invalid_token" };
   }
+  const keyId = rawKeyId && rawKeyId.trim() ? rawKeyId.trim().toLowerCase() : "primary";
+  let maxDevices = 0;
+  if (payload.max_dev !== undefined && payload.max_dev !== null) {
+    if (!Number.isSafeInteger(payload.max_dev) || payload.max_dev < 1 || payload.max_dev > 20) {
+      return { ok: false, status: 401, code: "invalid_token" };
+    }
+    maxDevices = payload.max_dev;
+  }
+  const tokenId = typeof payload.jti === "string"
+    ? payload.jti.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim().slice(0, 64)
+    : "";
   const nick = typeof payload.nick === "string"
     ? payload.nick.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "").trim()
     : "";
@@ -671,9 +713,12 @@ async function verifySupporterHeader(rawHeader, getCryptoKey, revoked) {
 
   let cryptoKey;
   try {
-    cryptoKey = await getCryptoKey();
+    cryptoKey = await getCryptoKey(keyId);
   } catch {
     throw new RelayError("sponsor_package", 0, "config");
+  }
+  if (!cryptoKey) {
+    return { ok: false, status: 401, code: "invalid_token" };
   }
   let verified = false;
   try {
@@ -692,10 +737,10 @@ async function verifySupporterHeader(rawHeader, getCryptoKey, revoked) {
   const tier = typeof payload.tier === "string" && payload.tier.trim()
     ? payload.tier.trim().toLowerCase()
     : "supporter";
-  if (!SPONSOR_ELIGIBLE_TIERS.has(tier)) {
+  if (requireDirectTier && !SPONSOR_ELIGIBLE_TIERS.has(tier)) {
     return { ok: false, status: 403, code: "tier_required" };
   }
-  return { ok: true, tier, tokenHash };
+  return { ok: true, tier, tokenHash, maxDevices, tokenId, keyId };
 }
 
 /**
@@ -729,6 +774,9 @@ export function createHandler({
   imageOriginReadsPerMin = DEFAULT_IMAGE_ORIGIN_READS_PER_MIN,
   imageOriginReadsPerDay = DEFAULT_IMAGE_ORIGIN_READS_PER_DAY,
   supporterPublicJwk = DEFAULT_SUPPORTER_PUBLIC_JWK,
+  supporterSubPublicJwks = DEFAULT_SUPPORTER_SUB_PUBLIC_JWKS,
+  supporterLeasePrivateJwk = null,
+  supporterUnbindCooldownDays = DEFAULT_SUPPORTER_UNBIND_COOLDOWN_DAYS,
   supporterRevokedHashes = "",
   sponsorCoffeeHourLimit = DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT,
   sponsorFounderHourLimit = DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT,
@@ -748,22 +796,52 @@ export function createHandler({
   const normalizedSponsorCoffeeLimit = normalizeNonNegativeLimit(sponsorCoffeeHourLimit, DEFAULT_SPONSOR_COFFEE_HOUR_LIMIT);
   const normalizedSponsorFounderLimit = normalizeNonNegativeLimit(sponsorFounderHourLimit, DEFAULT_SPONSOR_FOUNDER_HOUR_LIMIT);
   const normalizedSponsorAddressLimit = normalizeNonNegativeLimit(sponsorAddressHourLimit, DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT);
+  const normalizedUnbindCooldownDays = normalizeNonNegativeLimit(supporterUnbindCooldownDays, DEFAULT_SUPPORTER_UNBIND_COOLDOWN_DAYS);
   const revokedHashes = parseRevokedHashes(supporterRevokedHashes);
-  let supporterKeyPromise = null;
-  function getSupporterKey() {
-    if (!supporterKeyPromise) {
-      supporterKeyPromise = globalThis.crypto.subtle.importKey(
+  const supporterKeyPromises = new Map();
+  function getSupporterKey(keyId = "primary") {
+    const norm = typeof keyId === "string" && keyId.trim() ? keyId.trim().toLowerCase() : "primary";
+    const jwk = norm === "primary"
+      ? supporterPublicJwk
+      : (supporterSubPublicJwks && Object.hasOwn(supporterSubPublicJwks, norm) ? supporterSubPublicJwks[norm] : null);
+    if (!jwk) return Promise.resolve(null);
+    if (!supporterKeyPromises.has(norm)) {
+      const p = globalThis.crypto.subtle.importKey(
         "jwk",
-        supporterPublicJwk,
+        jwk,
         { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
         false,
         ["verify"],
       ).catch((err) => {
-        supporterKeyPromise = null;
+        supporterKeyPromises.delete(norm);
         throw err;
       });
+      supporterKeyPromises.set(norm, p);
     }
-    return supporterKeyPromise;
+    return supporterKeyPromises.get(norm);
+  }
+  let supporterLeaseKeyPromise = null;
+  function getSupporterLeaseKey() {
+    if (!supporterLeasePrivateJwk) return Promise.resolve(null);
+    if (!supporterLeaseKeyPromise) {
+      supporterLeaseKeyPromise = (async () => {
+        const jwk = typeof supporterLeasePrivateJwk === "string"
+          ? JSON.parse(supporterLeasePrivateJwk)
+          : supporterLeasePrivateJwk;
+        if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) return null;
+        return globalThis.crypto.subtle.importKey(
+          "jwk",
+          jwk,
+          { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+          false,
+          ["sign"],
+        );
+      })().catch(() => {
+        supporterLeaseKeyPromise = null;
+        return null;
+      });
+    }
+    return supporterLeaseKeyPromise;
   }
   const devicePack = createDevicePackMirror(fetchImpl, now);
   const effectiveUpdateStore = updateStore || imageStore;
@@ -790,6 +868,10 @@ export function createHandler({
   const reserveSponsorCoffeeToken = slidingQuota(normalizedSponsorCoffeeLimit, HOUR);
   const reserveSponsorFounderToken = slidingQuota(normalizedSponsorFounderLimit, HOUR);
   const reserveSponsorAddressRead = slidingQuota(normalizedSponsorAddressLimit, HOUR);
+  const reserveSupporterActivateIp = slidingQuota(DEFAULT_SUPPORTER_ACTIVATE_IP_HOUR_LIMIT, HOUR);
+  const reserveSupporterActivateToken = slidingQuota(DEFAULT_SUPPORTER_ACTIVATE_TOKEN_HOUR_LIMIT, HOUR);
+  const reserveSupporterDeactivateIp = slidingQuota(DEFAULT_SUPPORTER_DEACTIVATE_IP_HOUR_LIMIT, HOUR);
+  const reserveSupporterDeactivateToken = slidingQuota(DEFAULT_SUPPORTER_DEACTIVATE_TOKEN_HOUR_LIMIT, HOUR);
   let pausedUntil = 0;
   let latestRateLimit = null;
   // The creation quota stores only address hashes, success timestamps and pending counts.
@@ -1719,8 +1801,24 @@ export function createHandler({
     if (!auth.ok) {
       return respond(error(auth.status, auth.code, {
         "Cache-Control": "no-store",
-        Vary: "X-MyFinder-Supporter",
+        Vary: SPONSOR_VARY_HEADER,
       }));
+    }
+    if (auth.maxDevices > 0) {
+      const deviceId = (request.headers.get("x-myfinder-device") || "").trim().toLowerCase();
+      if (!DEVICE_ID_RE.test(deviceId)) {
+        return respond(error(403, "device_not_bound", {
+          "Cache-Control": "no-store",
+          Vary: SPONSOR_VARY_HEADER,
+        }));
+      }
+      const binding = await readSupporterBinding(auth.tokenHash);
+      if (!binding.exists || !binding.devices.some((d) => d.deviceId === deviceId)) {
+        return respond(error(403, "device_not_bound", {
+          "Cache-Control": "no-store",
+          Vary: SPONSOR_VARY_HEADER,
+        }));
+      }
     }
     const at = now();
     const addrKey = await hashAddress(info);
@@ -1730,7 +1828,7 @@ export function createHandler({
       return respond(error(429, "rate_limited", {
         "Retry-After": String(tokenReservation.retry),
         "Cache-Control": "no-store",
-        Vary: "X-MyFinder-Supporter",
+        Vary: SPONSOR_VARY_HEADER,
       }));
     }
     const addressReservation = reserveSponsorAddressRead(addrKey, at);
@@ -1739,7 +1837,7 @@ export function createHandler({
       return respond(error(429, "rate_limited", {
         "Retry-After": String(addressReservation.retry),
         "Cache-Control": "no-store",
-        Vary: "X-MyFinder-Supporter",
+        Vary: SPONSOR_VARY_HEADER,
       }));
     }
 
@@ -1756,7 +1854,7 @@ export function createHandler({
       if (!meta) {
         return respond(error(404, "invalid", {
           "Cache-Control": "no-store",
-          Vary: "X-MyFinder-Supporter",
+          Vary: SPONSOR_VARY_HEADER,
         }));
       }
       if (Number.isSafeInteger(meta.size) && meta.size > spec.maxBytes) {
@@ -1774,7 +1872,7 @@ export function createHandler({
               "Content-Range": `bytes */${totalSize}`,
               "Accept-Ranges": "bytes",
               "Cache-Control": "private, no-store",
-              Vary: "X-MyFinder-Supporter",
+              Vary: SPONSOR_VARY_HEADER,
               "X-Content-Type-Options": "nosniff",
               ...(metaEtag ? { ETag: metaEtag } : {}),
             },
@@ -1792,13 +1890,13 @@ export function createHandler({
             throw new RelayError("sponsor_package", 0, "storage");
           }
           if (!partial || partial.body === undefined || partial.body === null) {
-            return error(404, "invalid", { "Cache-Control": "no-store", Vary: "X-MyFinder-Supporter" });
+            return error(404, "invalid", { "Cache-Control": "no-store", Vary: SPONSOR_VARY_HEADER });
           }
           const partialEtag = resolvePackageEtag(partial, totalSize) || metaEtag;
           const partialHeaders = {
             "Content-Type": spec.contentType,
             "Cache-Control": "private, no-store",
-            Vary: "X-MyFinder-Supporter",
+            Vary: SPONSOR_VARY_HEADER,
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; sandbox",
             "Accept-Ranges": "bytes",
@@ -1825,7 +1923,7 @@ export function createHandler({
     if (!object) {
       return respond(error(404, "invalid", {
         "Cache-Control": "no-store",
-        Vary: "X-MyFinder-Supporter",
+        Vary: SPONSOR_VARY_HEADER,
       }));
     }
     if (Number.isSafeInteger(object.size) && object.size > spec.maxBytes) {
@@ -1837,7 +1935,7 @@ export function createHandler({
     const headers = {
       "Content-Type": spec.contentType,
       "Cache-Control": "private, no-store",
-      Vary: "X-MyFinder-Supporter",
+      Vary: SPONSOR_VARY_HEADER,
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; sandbox",
       "Accept-Ranges": "bytes",
@@ -1850,9 +1948,275 @@ export function createHandler({
       return new Response(null, { status: 200, headers });
     }
     if (object.body === undefined || object.body === null) {
-      return error(404, "invalid", { "Cache-Control": "no-store", Vary: "X-MyFinder-Supporter" });
+      return error(404, "invalid", { "Cache-Control": "no-store", Vary: SPONSOR_VARY_HEADER });
     }
     return new Response(object.body, { status: 200, headers });
+  }
+
+  function extractR2RawEtag(object) {
+    if (!object) return null;
+    if (typeof object.etag === "string" && object.etag) return object.etag.replace(/^"+|"+$/g, "");
+    if (typeof object.httpEtag === "string" && object.httpEtag) {
+      return object.httpEtag.replace(/^W\//, "").replace(/^"+|"+$/g, "");
+    }
+    return null;
+  }
+
+  async function readSupporterBinding(tokenHash) {
+    const bindingKey = `${SUPPORTER_BINDING_KEY_PREFIX}${tokenHash}.json`;
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function") {
+      throw new RelayError("supporter_binding", 503, "storage");
+    }
+    let object;
+    try {
+      object = await effectiveUpdateStore.get(bindingKey);
+    } catch {
+      throw new RelayError("supporter_binding", 503, "storage");
+    }
+    if (!object) {
+      return {
+        bindingKey,
+        exists: false,
+        etag: null,
+        maxDevices: 0,
+        devices: [],
+        lastUnbindAt: null,
+        unbindCount: 0,
+      };
+    }
+    let parsed;
+    try {
+      parsed = await readR2Json(object);
+    } catch {
+      throw new RelayError("supporter_binding", 503, "corrupt");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.devices)) {
+      throw new RelayError("supporter_binding", 503, "corrupt");
+    }
+    const devices = parsed.devices
+      .filter((d) => d && typeof d === "object" && typeof d.deviceId === "string" && DEVICE_ID_RE.test(d.deviceId))
+      .map((d) => ({
+        deviceId: d.deviceId,
+        firstBoundAt: typeof d.firstBoundAt === "string" ? d.firstBoundAt : null,
+        lastSeenAt: typeof d.lastSeenAt === "string" ? d.lastSeenAt : null,
+      }));
+    return {
+      bindingKey,
+      exists: true,
+      etag: extractR2RawEtag(object),
+      maxDevices: Number.isSafeInteger(parsed.maxDevices) && parsed.maxDevices > 0 ? parsed.maxDevices : 0,
+      devices,
+      lastUnbindAt: typeof parsed.lastUnbindAt === "string" ? parsed.lastUnbindAt : null,
+      unbindCount: Number.isSafeInteger(parsed.unbindCount) && parsed.unbindCount >= 0 ? parsed.unbindCount : 0,
+    };
+  }
+
+  async function readSupporterActivationPayload(request) {
+    const length = request.headers.get("content-length");
+    if (length !== null) {
+      if (!/^\d+$/.test(length)) return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+      if (Number(length) > SUPPORTER_ACTIVATION_MAX_BODY_BYTES) {
+        return { failure: error(413, "too_large", { "Cache-Control": "no-store" }) };
+      }
+    }
+    const type = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (type !== "application/json" || !request.body) {
+      return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+    }
+    const reader = request.body.getReader();
+    const chunks = [];
+    let size = 0;
+    let payload;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > SUPPORTER_ACTIVATION_MAX_BODY_BYTES) {
+          void reader.cancel().catch(() => {});
+          return { failure: error(413, "too_large", { "Cache-Control": "no-store" }) };
+        }
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+    } finally {
+      reader.releaseLock();
+    }
+    const expected = ["schema", "token", "deviceId"];
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)
+        || Object.keys(payload).length !== expected.length
+        || !expected.every((k) => Object.hasOwn(payload, k))
+        || payload.schema !== 1
+        || typeof payload.token !== "string"
+        || typeof payload.deviceId !== "string") {
+      return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+    }
+    const deviceId = payload.deviceId.trim().toLowerCase();
+    if (!DEVICE_ID_RE.test(deviceId)) {
+      return { failure: error(400, "invalid", { "Cache-Control": "no-store" }) };
+    }
+    return { token: payload.token, deviceId };
+  }
+
+  async function signSupporterLease(privateKey, payloadObj) {
+    const payloadBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
+    const sig = new Uint8Array(await globalThis.crypto.subtle.sign("RSASSA-PKCS1-v1_5", privateKey, payloadBytes));
+    return `${SUPPORTER_LEASE_PREFIX}${encodeBase64Url(payloadBytes)}.${encodeBase64Url(sig)}`;
+  }
+
+  async function handleSupporterActivate(request, info) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function" || typeof effectiveUpdateStore.put !== "function") {
+      return error(503, "lease_unavailable", { "Cache-Control": "no-store" });
+    }
+    const addrKey = await hashAddress(info);
+    const at = now();
+    const ipRes = reserveSupporterActivateIp(addrKey, at);
+    if (ipRes.retry) return error(429, "rate_limited", { "Retry-After": String(ipRes.retry), "Cache-Control": "no-store" });
+    const parsed = await readSupporterActivationPayload(request);
+    if (parsed.failure) { ipRes.release(); return parsed.failure; }
+    const auth = await verifySupporterHeader(parsed.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    if (!auth.ok) {
+      return error(auth.status, auth.code, { "Cache-Control": "no-store" });
+    }
+    const tokRes = reserveSupporterActivateToken(auth.tokenHash, at);
+    if (tokRes.retry) return error(429, "rate_limited", { "Retry-After": String(tokRes.retry), "Cache-Control": "no-store" });
+    const leaseKey = await getSupporterLeaseKey();
+    if (!leaseKey) {
+      return error(503, "lease_unavailable", { "Cache-Control": "no-store" });
+    }
+    const effectiveMax = auth.maxDevices > 0 ? auth.maxDevices : (auth.tier === "founder" ? 5 : 3);
+    const nowIso = new Date(at).toISOString();
+    let finalDevices = null;
+    let alreadyBound = false;
+    for (let attempt = 0; attempt < SUPPORTER_BINDING_CAS_RETRIES; attempt++) {
+      const current = await readSupporterBinding(auth.tokenHash);
+      const nextDevices = current.devices.map((d) => ({ ...d }));
+      const idx = nextDevices.findIndex((d) => d.deviceId === parsed.deviceId);
+      if (idx >= 0) {
+        alreadyBound = true;
+        nextDevices[idx].lastSeenAt = nowIso;
+      } else {
+        if (nextDevices.length >= effectiveMax) {
+          return json(403, { error: "device_limit_reached", maxDevices: effectiveMax, usedDevices: nextDevices.length }, { "Cache-Control": "no-store" });
+        }
+        alreadyBound = false;
+        nextDevices.push({ deviceId: parsed.deviceId, firstBoundAt: nowIso, lastSeenAt: nowIso });
+      }
+      const nextDoc = JSON.stringify({
+        schema: 1,
+        tokenHash: auth.tokenHash,
+        maxDevices: effectiveMax,
+        devices: nextDevices,
+        lastUnbindAt: current.lastUnbindAt,
+        unbindCount: current.unbindCount,
+        updatedAt: nowIso,
+      });
+      const onlyIf = current.exists
+        ? (current.etag ? { etagMatches: current.etag } : undefined)
+        : { etagDoesNotMatch: "*" };
+      let written;
+      try {
+        written = await effectiveUpdateStore.put(current.bindingKey, new TextEncoder().encode(nextDoc), {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+          ...(onlyIf ? { onlyIf } : {}),
+        });
+      } catch {
+        throw new RelayError("supporter_binding", 503, "storage");
+      }
+      if (written !== null) {
+        finalDevices = nextDevices;
+        break;
+      }
+    }
+    if (!finalDevices) return error(503, "contention", { "Cache-Control": "no-store" });
+    const lease = await signSupporterLease(leaseKey, {
+      v: 1,
+      app: SPONSOR_APP_ID,
+      token_hash: auth.tokenHash,
+      device_id: parsed.deviceId,
+      tier: auth.tier,
+      max_dev: effectiveMax,
+      used_dev: finalDevices.length,
+      bound_at: nowIso,
+      key_id: SUPPORTER_LEASE_KEY_ID,
+    });
+    return json(200, {
+      schema: 1,
+      lease,
+      usedDevices: finalDevices.length,
+      maxDevices: effectiveMax,
+      alreadyBound,
+    }, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterDeactivate(request, info) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function" || typeof effectiveUpdateStore.put !== "function") {
+      return error(503, "lease_unavailable", { "Cache-Control": "no-store" });
+    }
+    const addrKey = await hashAddress(info);
+    const at = now();
+    const ipRes = reserveSupporterDeactivateIp(addrKey, at);
+    if (ipRes.retry) return error(429, "rate_limited", { "Retry-After": String(ipRes.retry), "Cache-Control": "no-store" });
+    const parsed = await readSupporterActivationPayload(request);
+    if (parsed.failure) { ipRes.release(); return parsed.failure; }
+    const auth = await verifySupporterHeader(parsed.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    if (!auth.ok) {
+      return error(auth.status, auth.code, { "Cache-Control": "no-store" });
+    }
+    const tokRes = reserveSupporterDeactivateToken(auth.tokenHash, at);
+    if (tokRes.retry) return error(429, "rate_limited", { "Retry-After": String(tokRes.retry), "Cache-Control": "no-store" });
+    const effectiveMax = auth.maxDevices > 0 ? auth.maxDevices : (auth.tier === "founder" ? 5 : 3);
+    const cooldownMs = normalizedUnbindCooldownDays * DAY;
+    const nowIso = new Date(at).toISOString();
+    for (let attempt = 0; attempt < SUPPORTER_BINDING_CAS_RETRIES; attempt++) {
+      const current = await readSupporterBinding(auth.tokenHash);
+      if (!current.exists || !current.devices.some((d) => d.deviceId === parsed.deviceId)) {
+        return json(200, { schema: 1, unbound: false, usedDevices: current.devices.length, maxDevices: effectiveMax }, { "Cache-Control": "no-store" });
+      }
+      if (cooldownMs > 0 && current.lastUnbindAt) {
+        const lastMs = Date.parse(current.lastUnbindAt);
+        if (Number.isFinite(lastMs) && at - lastMs < cooldownMs) {
+          const nextAvailableMs = lastMs + cooldownMs;
+          const retryAfterDays = Math.max(1, Math.ceil((nextAvailableMs - at) / DAY));
+          return json(403, {
+            error: "unbind_cooldown",
+            nextAvailableAt: new Date(nextAvailableMs).toISOString(),
+            retryAfterDays,
+          }, { "Cache-Control": "no-store" });
+        }
+      }
+      const nextDevices = current.devices.filter((d) => d.deviceId !== parsed.deviceId);
+      const nextDoc = JSON.stringify({
+        schema: 1,
+        tokenHash: auth.tokenHash,
+        maxDevices: effectiveMax,
+        devices: nextDevices,
+        lastUnbindAt: nowIso,
+        unbindCount: current.unbindCount + 1,
+        updatedAt: nowIso,
+      });
+      const onlyIf = current.etag ? { etagMatches: current.etag } : undefined;
+      let written;
+      try {
+        written = await effectiveUpdateStore.put(current.bindingKey, new TextEncoder().encode(nextDoc), {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+          ...(onlyIf ? { onlyIf } : {}),
+        });
+      } catch {
+        throw new RelayError("supporter_binding", 503, "storage");
+      }
+      if (written !== null) {
+        return json(200, { schema: 1, unbound: true, usedDevices: nextDevices.length, maxDevices: effectiveMax }, { "Cache-Control": "no-store" });
+      }
+    }
+    return error(503, "contention", { "Cache-Control": "no-store" });
   }
 
   async function supplement(payload, info, requestUrl) {
@@ -1951,6 +2315,12 @@ export function createHandler({
         isImageRoute = true;
         // pathname stays encoded: never decode or reinterpret the storage path.
         return await serveImage(request, info, path.slice(IMAGE_ROUTE_PREFIX.length), context);
+      }
+      if (path === SUPPORTER_ACTIVATE_PATH) {
+        return await handleSupporterActivate(request, info);
+      }
+      if (path === SUPPORTER_DEACTIVATE_PATH) {
+        return await handleSupporterDeactivate(request, info);
       }
       if (path === "/health") {
         return request.method === "GET" ? json(200, { ok: true }) : error(405, "invalid", { Allow: "GET" });

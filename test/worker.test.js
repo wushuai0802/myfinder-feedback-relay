@@ -106,6 +106,14 @@ test("Cloudflare Pages proxy forwards /update/v2/ routes to RELAY service and bl
   assert.equal(otherUpdateRes.status, 200);
   assert.deepEqual(await otherUpdateRes.json(), { proxied: "/update/v2/other.json" });
 
+  const activateRes = await onRequest(makeContext("https://fb.ugnas.cc/supporter/v1/activate"));
+  assert.equal(activateRes.status, 200);
+  assert.deepEqual(await activateRes.json(), { proxied: "/supporter/v1/activate" });
+
+  const deactivateRes = await onRequest(makeContext("https://fb.ugnas.cc/supporter/v1/deactivate"));
+  assert.equal(deactivateRes.status, 200);
+  assert.deepEqual(await deactivateRes.json(), { proxied: "/supporter/v1/deactivate" });
+
   let forwardedSupporterHeader = null;
   const sponsorRes = await onRequest({
     request: new Request("https://fb.ugnas.cc/update/v2/sponsor/1.4.4-beta.1/SHA256SUMS.txt", {
@@ -131,6 +139,8 @@ test("Cloudflare Pages proxy forwards /update/v2/ routes to RELAY service and bl
     "/update/v2/latest.json",
     "/update/v2/latest.json.sig",
     "/update/v2/other.json",
+    "/supporter/v1/activate",
+    "/supporter/v1/deactivate",
     "/update/v2/sponsor/1.4.4-beta.1/SHA256SUMS.txt",
   ]);
 

@@ -96,7 +96,7 @@ test("built-in production RSA-3072 JWK imports cleanly and rejects untrusted sig
   assert.equal(res.status, 401);
   assert.deepEqual(await res.json(), { error: "invalid_token" });
   assert.equal(res.headers.get("cache-control"), "no-store");
-  assert.equal(res.headers.get("vary"), "X-MyFinder-Supporter");
+  assert.equal(res.headers.get("vary"), "X-MyFinder-Supporter, X-MyFinder-Device");
   assert.equal(store.getCount, 0);
 });
 
@@ -151,7 +151,7 @@ test("streams signed package files for coffee (>=9.9) and founder tiers with str
   assert.equal(zipRes.status, 200);
   assert.equal(zipRes.headers.get("content-type"), "application/zip");
   assert.equal(zipRes.headers.get("cache-control"), "private, no-store");
-  assert.equal(zipRes.headers.get("vary"), "X-MyFinder-Supporter");
+  assert.equal(zipRes.headers.get("vary"), "X-MyFinder-Supporter, X-MyFinder-Device");
   assert.equal(zipRes.headers.get("x-content-type-options"), "nosniff");
   assert.equal(zipRes.headers.get("content-length"), String(zipBytes.byteLength));
   assert.equal(

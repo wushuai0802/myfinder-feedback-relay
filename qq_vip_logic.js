@@ -3,7 +3,16 @@
 
 export const QQ_NUMBER_RE = /^[1-9][0-9]{4,11}$/;
 export const QQ_JOIN_CODE_RE = /^MFQQ-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{10}$/;
+export const OFFLINE_2FA_TAG_RE = /^[SCF][0-9A-F]{10}$/;
 export const QQ_VIP_ELIGIBLE_TIERS = new Set(["supporter", "coffee", "founder"]);
+
+export function deriveOfflineTagFromHash(tokenHash, tier) {
+  const cleanHash = String(tokenHash || "").trim().toUpperCase();
+  if (!/^[0-9A-F]{10,}$/.test(cleanHash)) return "";
+  const t = String(tier || "").trim().toLowerCase();
+  const prefix = t === "founder" ? "F" : (t === "coffee" ? "C" : "S");
+  return `${prefix}${cleanHash.slice(0, 10)}`;
+}
 export const DEFAULT_QQ_VIP_CODE_TTL_SECONDS = 1800; // 30 分钟
 export const QQ_VIP_RESERVATION_TTL_MS = 5 * 60 * 1000; // 5 分钟预留保护窗口
 export const QQ_VIP_AUDIT_MAX_ROWS = 5000;
@@ -146,7 +155,14 @@ export function initQqVipSchema(sql) {
       bound_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_joined_at TEXT,
-      revoked_at TEXT
+      revoked_at TEXT,
+      offline_tag TEXT
+    );
+    CREATE TABLE IF NOT EXISTS offline_2fa_sync_events (
+      event_key TEXT PRIMARY KEY,
+      tag TEXT NOT NULL,
+      qq_number TEXT NOT NULL,
+      synced_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS join_codes (
       code TEXT PRIMARY KEY,
@@ -177,6 +193,9 @@ export function initQqVipSchema(sql) {
   const cols = allRows(sql.exec(`PRAGMA table_info(entitlement_bindings)`));
   if (!cols.some((c) => c && c.name === "revoked_at")) {
     sql.exec(`ALTER TABLE entitlement_bindings ADD COLUMN revoked_at TEXT`);
+  }
+  if (!cols.some((c) => c && c.name === "offline_tag")) {
+    sql.exec(`ALTER TABLE entitlement_bindings ADD COLUMN offline_tag TEXT`);
   }
 }
 
@@ -216,8 +235,49 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
       return { ok: false, status: 400, code: "invalid" };
     }
 
+    const offlineTag = deriveOfflineTagFromHash(tokenHash, tier);
+    const offlinePlaceholderId = offlineTag ? `tag:${offlineTag}` : "";
+    const offlinePlaceholder = offlinePlaceholderId
+      ? firstRow(sql.exec(
+          `SELECT entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at, offline_tag
+           FROM entitlement_bindings WHERE entitlement_id = ?`,
+          offlinePlaceholderId,
+        ))
+      : null;
+    if (offlinePlaceholder) {
+      if (offlinePlaceholder.revoked_at) {
+        appendAuditRow(insertAudit, {
+          atIso: nowIso,
+          action: "issue_denied_revoked",
+          entitlementId,
+          qqNumber,
+          code: "",
+          flag: "",
+          detail: "offline_binding_revoked",
+        });
+        return { ok: false, status: 403, code: "revoked" };
+      }
+      if (offlinePlaceholder.qq_number !== qqNumber) {
+        appendAuditRow(insertAudit, {
+          atIso: nowIso,
+          action: "issue_denied_offline_bound",
+          entitlementId,
+          qqNumber,
+          code: "",
+          flag: "",
+          detail: `offline_bound=${maskQq(offlinePlaceholder.qq_number)}`,
+        });
+        return {
+          ok: false,
+          status: 403,
+          code: "qq_already_bound",
+          maskedQq: maskQq(offlinePlaceholder.qq_number),
+        };
+      }
+    }
+
     const existing = firstRow(sql.exec(
-      `SELECT entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at
+      `SELECT entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at, offline_tag
        FROM entitlement_bindings WHERE entitlement_id = ?`,
       entitlementId,
     ));
@@ -237,6 +297,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
         });
         return { ok: false, status: 403, code: "revoked" };
       }
+      const mergedJoinCount = Number(existing.join_count || 0) + (offlinePlaceholder ? Number(offlinePlaceholder.join_count || 0) : 0);
       if (existing.qq_number !== qqNumber) {
         // P1-7: 成功入群前（join_count=0 且无有效预留）允许用户自助更正填错的 QQ。
         const existingReserved = allRows(sql.exec(
@@ -250,13 +311,13 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
           const expAt = parseMs(r.expires_at);
           return Number.isFinite(resAt) && nowMs - resAt < QQ_VIP_RESERVATION_TTL_MS && Number.isFinite(expAt) && nowMs < expAt;
         });
-        if (Number(existing.join_count || 0) === 0 && !hasLiveReservation) {
+        if (mergedJoinCount === 0 && !hasLiveReservation) {
           reboundBeforeJoin = true;
           sql.exec(
             `UPDATE entitlement_bindings
-             SET token_hash = ?, qq_number = ?, nick = ?, tier = ?, updated_at = ?
+             SET token_hash = ?, qq_number = ?, nick = ?, tier = ?, offline_tag = ?, updated_at = ?
              WHERE entitlement_id = ?`,
-            tokenHash, qqNumber, nick, tier, nowIso, entitlementId,
+            tokenHash, qqNumber, nick, tier, offlineTag || existing.offline_tag || null, nowIso, entitlementId,
           );
           appendAuditRow(insertAudit, {
             atIso: nowIso,
@@ -288,16 +349,39 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
         alreadyBound = true;
         sql.exec(
           `UPDATE entitlement_bindings
-           SET token_hash = ?, nick = ?, tier = ?, updated_at = ?
+           SET token_hash = ?, nick = ?, tier = ?, offline_tag = ?, updated_at = ?
            WHERE entitlement_id = ?`,
-          tokenHash, nick, tier, nowIso, entitlementId,
+          tokenHash, nick, tier, offlineTag || existing.offline_tag || null, nowIso, entitlementId,
         );
       }
+      if (offlinePlaceholder && offlinePlaceholder.qq_number === qqNumber) {
+        const mergedLastJoined = existing.last_joined_at || offlinePlaceholder.last_joined_at || null;
+        sql.exec(
+          `UPDATE entitlement_bindings
+           SET join_count = ?, last_joined_at = ?, offline_tag = ?, updated_at = ?
+           WHERE entitlement_id = ?`,
+          mergedJoinCount, mergedLastJoined, offlineTag, nowIso, entitlementId,
+        );
+        sql.exec(`DELETE FROM entitlement_bindings WHERE entitlement_id = ?`, offlinePlaceholderId);
+      }
+    } else if (offlinePlaceholder && offlinePlaceholder.qq_number === qqNumber) {
+      alreadyBound = true;
+      sql.exec(
+        `INSERT INTO entitlement_bindings (entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, updated_at, last_joined_at, offline_tag)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        entitlementId, tokenHash, qqNumber, nick, tier,
+        Number(offlinePlaceholder.join_count || 0),
+        offlinePlaceholder.bound_at || nowIso,
+        nowIso,
+        offlinePlaceholder.last_joined_at || null,
+        offlineTag,
+      );
+      sql.exec(`DELETE FROM entitlement_bindings WHERE entitlement_id = ?`, offlinePlaceholderId);
     } else {
       sql.exec(
-        `INSERT INTO entitlement_bindings (entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, updated_at, last_joined_at)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL)`,
-        entitlementId, tokenHash, qqNumber, nick, tier, nowIso, nowIso,
+        `INSERT INTO entitlement_bindings (entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, updated_at, last_joined_at, offline_tag)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL, ?)`,
+        entitlementId, tokenHash, qqNumber, nick, tier, nowIso, nowIso, offlineTag || null,
       );
     }
 
@@ -314,7 +398,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
         const resAt = parseMs(row.reserved_at);
         const expAt = parseMs(row.expires_at);
         if (!Number.isFinite(resAt) || nowMs - resAt >= QQ_VIP_RESERVATION_TTL_MS || !Number.isFinite(expAt) || nowMs >= expAt) {
-          sql.exec(`UPDATE join_codes SET status = 'expired', reservation_id = NULL WHERE code = ?`, row.code);
+          sql.exec(`UPDATE join_codes SET status = 'expired' WHERE code = ?`, row.code);
         }
       }
     }
@@ -502,7 +586,8 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
       return { ok: false, status: 403, code: "revoked" };
     }
 
-    if (row.status !== "reserved" || row.reservation_id !== flag) {
+    const canRecoverExpiredReservation = row.status === "expired" && row.reservation_id === flag;
+    if ((!canRecoverExpiredReservation && row.status !== "reserved") || row.reservation_id !== flag) {
       return { ok: false, status: 409, code: "reservation_mismatch" };
     }
     const resMs = parseMs(row.reserved_at);
@@ -691,6 +776,90 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
     };
   }
 
+  if (op === "offline_2fa_sync") {
+    const tag = String(args.tag || "").trim().toUpperCase();
+    const qqNumber = String(args.qqNumber || "").trim();
+    const tier = String(args.tier || "").trim().toLowerCase();
+    const eventKey = cleanFlag(args.eventKey);
+    const slot = Number(args.slot);
+    const revokedSet = args.revokedHashes;
+    if (!OFFLINE_2FA_TAG_RE.test(tag) || !QQ_NUMBER_RE.test(qqNumber) || !QQ_VIP_ELIGIBLE_TIERS.has(tier)
+        || !eventKey || !Number.isSafeInteger(slot) || slot <= 0) {
+      return { ok: false, status: 400, code: "invalid" };
+    }
+    const seen = firstRow(sql.exec(`SELECT event_key, tag, qq_number FROM offline_2fa_sync_events WHERE event_key = ?`, eventKey));
+    if (seen) {
+      return { ok: true, status: 200, idempotent: true, tag: seen.tag, qqNumber: seen.qq_number };
+    }
+    const hashPrefix = tag.slice(1).toLowerCase();
+    const placeholderId = `tag:${tag}`;
+    const target = firstRow(sql.exec(
+      `SELECT entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at, offline_tag
+       FROM entitlement_bindings
+       WHERE offline_tag = ? OR entitlement_id = ? OR (token_hash != '' AND lower(substr(token_hash, 1, 10)) = ?)
+       ORDER BY CASE WHEN entitlement_id = ? THEN 1 ELSE 0 END ASC
+       LIMIT 1`,
+      tag, placeholderId, hashPrefix, placeholderId,
+    ));
+    if (target) {
+      if (target.revoked_at || (target.token_hash && isRevokedHash(target.token_hash, revokedSet))) {
+        return { ok: false, status: 403, code: "revoked" };
+      }
+      if (target.qq_number !== qqNumber) {
+        appendAuditRow(insertAudit, {
+          atIso: nowIso,
+          action: "offline_2fa_sync_conflict",
+          entitlementId: target.entitlement_id,
+          qqNumber,
+          code: "",
+          flag: eventKey,
+          detail: `bound=${maskQq(target.qq_number)} tag=${tag}`,
+        });
+        return { ok: false, status: 409, code: "qq_already_bound", maskedQq: maskQq(target.qq_number) };
+      }
+      const nextCount = Number(target.join_count || 0) + 1;
+      sql.exec(
+        `INSERT INTO offline_2fa_sync_events (event_key, tag, qq_number, synced_at) VALUES (?, ?, ?, ?)`,
+        eventKey, tag, qqNumber, nowIso,
+      );
+      sql.exec(
+        `UPDATE entitlement_bindings
+         SET offline_tag = ?, join_count = ?, last_joined_at = ?, updated_at = ?
+         WHERE entitlement_id = ?`,
+        tag, nextCount, nowIso, nowIso, target.entitlement_id,
+      );
+      appendAuditRow(insertAudit, {
+        atIso: nowIso,
+        action: "offline_2fa_sync_ok",
+        entitlementId: target.entitlement_id,
+        qqNumber,
+        code: "",
+        flag: eventKey,
+        detail: `tag=${tag} join_count=${nextCount}`,
+      });
+      return { ok: true, status: 200, entitlementId: target.entitlement_id, tag, qqNumber, joinCount: nextCount };
+    }
+    sql.exec(
+      `INSERT INTO offline_2fa_sync_events (event_key, tag, qq_number, synced_at) VALUES (?, ?, ?, ?)`,
+      eventKey, tag, qqNumber, nowIso,
+    );
+    sql.exec(
+      `INSERT INTO entitlement_bindings (entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, updated_at, last_joined_at, offline_tag)
+       VALUES (?, '', ?, '', ?, 1, ?, ?, ?, ?)`,
+      placeholderId, qqNumber, tier, nowIso, nowIso, nowIso, tag,
+    );
+    appendAuditRow(insertAudit, {
+      atIso: nowIso,
+      action: "offline_2fa_sync_created",
+      entitlementId: placeholderId,
+      qqNumber,
+      code: "",
+      flag: eventKey,
+      detail: `tag=${tag} tier=${tier}`,
+    });
+    return { ok: true, status: 200, entitlementId: placeholderId, tag, qqNumber, joinCount: 1 };
+  }
+
   if (op === "admin_rebind") {
     const entitlementId = String(args.entitlementId || "").trim();
     const oldQqNumber = String(args.oldQqNumber || "").trim();
@@ -700,12 +869,12 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
     }
     const matches = entitlementId
       ? allRows(sql.exec(
-          `SELECT entitlement_id, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at
+          `SELECT entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at, offline_tag
            FROM entitlement_bindings WHERE entitlement_id = ?`,
           entitlementId,
         ))
       : allRows(sql.exec(
-          `SELECT entitlement_id, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at
+          `SELECT entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at, offline_tag
            FROM entitlement_bindings WHERE qq_number = ?`,
           oldQqNumber,
         ));
@@ -713,12 +882,14 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
     if (matches.length > 1) return { ok: false, status: 409, code: "ambiguous_target", candidates: matches.map(formatCandidate) };
     const target = matches[0];
     if (target.revoked_at) return { ok: false, status: 403, code: "revoked" };
+    const targetOfflineTag = target.offline_tag || (target.token_hash ? deriveOfflineTagFromHash(target.token_hash, target.tier) : "");
     if (target.qq_number === newQqNumber) {
       return {
         ok: true,
         status: 200,
         idempotent: true,
         entitlementId: target.entitlement_id,
+        offlineTag: targetOfflineTag,
         oldMaskedQq: maskQq(target.qq_number),
         newQqNumber,
         newMaskedQq: maskQq(newQqNumber),
@@ -753,6 +924,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
       ok: true,
       status: 200,
       entitlementId: target.entitlement_id,
+      offlineTag: targetOfflineTag,
       oldMaskedQq: maskQq(target.qq_number),
       newQqNumber,
       newMaskedQq: maskQq(newQqNumber),
@@ -771,12 +943,12 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
     }
     const matches = entitlementId
       ? allRows(sql.exec(
-          `SELECT entitlement_id, qq_number, nick, tier, revoked_at
+          `SELECT entitlement_id, token_hash, qq_number, nick, tier, revoked_at, offline_tag
            FROM entitlement_bindings WHERE entitlement_id = ?`,
           entitlementId,
         ))
       : allRows(sql.exec(
-          `SELECT entitlement_id, qq_number, nick, tier, revoked_at
+          `SELECT entitlement_id, token_hash, qq_number, nick, tier, revoked_at, offline_tag
            FROM entitlement_bindings WHERE qq_number = ?`,
           qqNumber,
         ));
@@ -786,12 +958,14 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
     if (entitlementId && qqNumber && target.qq_number !== qqNumber) {
       return { ok: false, status: 409, code: "qq_mismatch", maskedQq: maskQq(target.qq_number) };
     }
+    const targetOfflineTag = target.offline_tag || (target.token_hash ? deriveOfflineTagFromHash(target.token_hash, target.tier) : "");
     if (target.revoked_at) {
       return {
         ok: true,
         status: 200,
         idempotent: true,
         entitlementId: target.entitlement_id,
+        offlineTag: targetOfflineTag,
         qqNumber: target.qq_number,
         maskedQq: maskQq(target.qq_number),
         nick: target.nick,
@@ -822,6 +996,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
       ok: true,
       status: 200,
       entitlementId: target.entitlement_id,
+      offlineTag: targetOfflineTag,
       qqNumber: target.qq_number,
       maskedQq: maskQq(target.qq_number),
       nick: target.nick,
@@ -836,6 +1011,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
 export function createInMemoryQqVipStore({ now = Date.now, rngBytes } = {}) {
   const bindings = new Map();
   const codes = new Map();
+  const syncEvents = new Map();
   const audit = [];
   let auditSeq = 0;
 
@@ -868,12 +1044,54 @@ export function createInMemoryQqVipStore({ now = Date.now, rngBytes } = {}) {
           .slice(0, 20)
           .map((r) => ({ ...r }));
       }
+      if (q.includes("FROM offline_2fa_sync_events WHERE event_key = ?")) {
+        const row = syncEvents.get(params[0]);
+        return row ? [{ ...row }] : [];
+      }
+      if (q.startsWith("INSERT INTO offline_2fa_sync_events")) {
+        syncEvents.set(params[0], { event_key: params[0], tag: params[1], qq_number: params[2], synced_at: params[3] });
+        return [];
+      }
+      if (q.includes("FROM entitlement_bindings WHERE offline_tag = ? OR entitlement_id = ?")) {
+        const [tag, placeholderId, hashPrefix] = params;
+        const rows = Array.from(bindings.values()).filter((r) =>
+          r.offline_tag === tag
+          || r.entitlement_id === placeholderId
+          || (r.token_hash && String(r.token_hash).toLowerCase().slice(0, 10) === hashPrefix),
+        );
+        rows.sort((a, b) => (a.entitlement_id === placeholderId ? 1 : 0) - (b.entitlement_id === placeholderId ? 1 : 0));
+        return rows.slice(0, 1).map((r) => ({ ...r }));
+      }
+      if (q.startsWith("DELETE FROM entitlement_bindings WHERE entitlement_id = ?")) {
+        bindings.delete(params[0]);
+        return [];
+      }
       if (q.endsWith("FROM entitlement_bindings WHERE entitlement_id = ?")) {
         const row = bindings.get(params[0]);
         return row ? [{ ...row }] : [];
       }
       if (q.endsWith("FROM entitlement_bindings WHERE qq_number = ?")) {
         return Array.from(bindings.values()).filter((r) => r.qq_number === params[0]).map((r) => ({ ...r }));
+      }
+      if (q.startsWith("UPDATE entitlement_bindings SET offline_tag = ?, join_count = ?, last_joined_at = ?, updated_at = ?")) {
+        const row = bindings.get(params[4]);
+        if (row) {
+          row.offline_tag = params[0];
+          row.join_count = params[1];
+          row.last_joined_at = params[2];
+          row.updated_at = params[3];
+        }
+        return [];
+      }
+      if (q.startsWith("UPDATE entitlement_bindings SET join_count = ?, last_joined_at = ?, offline_tag = ?, updated_at = ?")) {
+        const row = bindings.get(params[4]);
+        if (row) {
+          row.join_count = params[0];
+          row.last_joined_at = params[1];
+          row.offline_tag = params[2];
+          row.updated_at = params[3];
+        }
+        return [];
       }
       if (q.startsWith("UPDATE entitlement_bindings SET qq_number = ?")) {
         const row = bindings.get(params[2]);
@@ -911,6 +1129,29 @@ export function createInMemoryQqVipStore({ now = Date.now, rngBytes } = {}) {
         }
         return [];
       }
+      if (q.startsWith("UPDATE entitlement_bindings SET token_hash = ?, qq_number = ?, nick = ?, tier = ?, offline_tag = ?")) {
+        const row = bindings.get(params[6]);
+        if (row) {
+          row.token_hash = params[0];
+          row.qq_number = params[1];
+          row.nick = params[2];
+          row.tier = params[3];
+          row.offline_tag = params[4];
+          row.updated_at = params[5];
+        }
+        return [];
+      }
+      if (q.startsWith("UPDATE entitlement_bindings SET token_hash = ?, nick = ?, tier = ?, offline_tag = ?")) {
+        const row = bindings.get(params[5]);
+        if (row) {
+          row.token_hash = params[0];
+          row.nick = params[1];
+          row.tier = params[2];
+          row.offline_tag = params[3];
+          row.updated_at = params[4];
+        }
+        return [];
+      }
       if (q.startsWith("UPDATE entitlement_bindings SET token_hash = ?, qq_number = ?")) {
         const row = bindings.get(params[5]);
         if (row) {
@@ -941,6 +1182,38 @@ export function createInMemoryQqVipStore({ now = Date.now, rngBytes } = {}) {
         }
         return [];
       }
+      if (q.startsWith("INSERT INTO entitlement_bindings (entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, updated_at, last_joined_at, offline_tag) VALUES (?, '', ?, '', ?, 1")) {
+        bindings.set(params[0], {
+          entitlement_id: params[0],
+          token_hash: "",
+          qq_number: params[1],
+          nick: "",
+          tier: params[2],
+          join_count: 1,
+          bound_at: params[3],
+          updated_at: params[4],
+          last_joined_at: params[5],
+          revoked_at: null,
+          offline_tag: params[6],
+        });
+        return [];
+      }
+      if (q.startsWith("INSERT INTO entitlement_bindings (entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, updated_at, last_joined_at, offline_tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+        bindings.set(params[0], {
+          entitlement_id: params[0],
+          token_hash: params[1],
+          qq_number: params[2],
+          nick: params[3],
+          tier: params[4],
+          join_count: params[5],
+          bound_at: params[6],
+          updated_at: params[7],
+          last_joined_at: params[8],
+          revoked_at: null,
+          offline_tag: params[9],
+        });
+        return [];
+      }
       if (q.startsWith("INSERT INTO entitlement_bindings")) {
         bindings.set(params[0], {
           entitlement_id: params[0],
@@ -953,6 +1226,7 @@ export function createInMemoryQqVipStore({ now = Date.now, rngBytes } = {}) {
           updated_at: params[6],
           last_joined_at: null,
           revoked_at: null,
+          offline_tag: params[7] ?? null,
         });
         return [];
       }
@@ -992,6 +1266,11 @@ export function createInMemoryQqVipStore({ now = Date.now, rngBytes } = {}) {
         if (row) row.status = "superseded";
         return [];
       }
+      if (q === "UPDATE join_codes SET status = 'expired' WHERE code = ?") {
+        const row = codes.get(params[0]);
+        if (row) row.status = "expired";
+        return [];
+      }
       if (q === "UPDATE join_codes SET status = 'expired', reservation_id = NULL WHERE code = ?") {
         const row = codes.get(params[0]);
         if (row) { row.status = "expired"; row.reservation_id = null; }
@@ -1027,9 +1306,10 @@ export function createInMemoryQqVipStore({ now = Date.now, rngBytes } = {}) {
     async commitJoinCode(args) { return runQqVipOp(execSqlCompat, "commit", args, { nowMs: now(), rngBytes }); },
     async releaseJoinCode(args) { return runQqVipOp(execSqlCompat, "release", args, { nowMs: now(), rngBytes }); },
     async getMemberStatus(args) { return runQqVipOp(execSqlCompat, "member_status", args, { nowMs: now(), rngBytes }); },
+    async offline2faSync(args) { return runQqVipOp(execSqlCompat, "offline_2fa_sync", args, { nowMs: now(), rngBytes }); },
     async adminLookup(args) { return runQqVipOp(execSqlCompat, "admin_lookup", args, { nowMs: now(), rngBytes }); },
     async adminRebind(args) { return runQqVipOp(execSqlCompat, "admin_rebind", args, { nowMs: now(), rngBytes }); },
     async adminRevoke(args) { return runQqVipOp(execSqlCompat, "admin_revoke", args, { nowMs: now(), rngBytes }); },
-    _debug: { bindings, codes, audit },
+    _debug: { bindings, codes, syncEvents, audit },
   };
 }

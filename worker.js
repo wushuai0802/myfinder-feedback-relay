@@ -7,6 +7,8 @@ let configKey = "";
 let handlerToken;
 let handlerLeaseJwk;
 let handlerQqBotSecret;
+let handlerQqBotWebhookUrl;
+let handlerQqBotWebhookSecret;
 let handlerVip2faKey;
 let handlerImageStore;
 let handlerUpdateStore;
@@ -31,6 +33,7 @@ function createDoQqVipStore(namespace, groupId) {
     commitJoinCode: (args) => callOp("commit", args),
     releaseJoinCode: (args) => callOp("release", args),
     getMemberStatus: (args) => callOp("member_status", args),
+    offline2faSync: (args) => callOp("offline_2fa_sync", args),
     adminLookup: (args) => callOp("admin_lookup", args),
     adminRebind: (args) => callOp("admin_rebind", args),
     adminRevoke: (args) => callOp("admin_revoke", args),
@@ -73,6 +76,10 @@ export default {
     const sponsorAddressHourLimit = parseEnvNonNegativeInt(env.SPONSOR_ADDRESS_HOUR_LIMIT);
     const qqBotVerifySecret = typeof env.QQ_BOT_VERIFY_SECRET === "string"
       ? env.QQ_BOT_VERIFY_SECRET.trim() : "";
+    const qqBotWebhookUrl = typeof env.QQ_BOT_WEBHOOK_URL === "string"
+      ? env.QQ_BOT_WEBHOOK_URL.trim() : "";
+    const qqBotWebhookSecret = typeof env.QQ_BOT_WEBHOOK_SECRET === "string"
+      ? env.QQ_BOT_WEBHOOK_SECRET.trim() : "";
     const qqVipGroupId = typeof env.QQ_VIP_GROUP_ID === "string" && env.QQ_VIP_GROUP_ID.trim()
       ? env.QQ_VIP_GROUP_ID.trim() : "1141321904";
     const qqVipGroupName = typeof env.QQ_VIP_GROUP_NAME === "string" && env.QQ_VIP_GROUP_NAME.trim()
@@ -108,13 +115,15 @@ export default {
       sponsorFounderHourLimit ?? "",
       sponsorAddressHourLimit ?? "",
       qqBotVerifySecret ? "qb" : "-",
+      qqBotWebhookUrl ? "qbwu" : "-",
+      qqBotWebhookSecret ? "qbws" : "-",
       vip2faMasterKey ? "2fa" : "-",
       qqVipGroupId,
       qqVipGroupName,
       qqVipCodeTtlSeconds ?? "",
       imageCache ? "c" : "-",
     ].join("|");
-    if (!handler || key !== configKey || token !== handlerToken || supporterLeasePrivateJwk !== handlerLeaseJwk || qqBotVerifySecret !== handlerQqBotSecret || vip2faMasterKey !== handlerVip2faKey || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
+    if (!handler || key !== configKey || token !== handlerToken || supporterLeasePrivateJwk !== handlerLeaseJwk || qqBotVerifySecret !== handlerQqBotSecret || qqBotWebhookUrl !== handlerQqBotWebhookUrl || qqBotWebhookSecret !== handlerQqBotWebhookSecret || vip2faMasterKey !== handlerVip2faKey || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
       handler = createHandler({
         token,
         repo: env.FEEDBACK_REPO || undefined,
@@ -126,6 +135,8 @@ export default {
         imageCache,
         updateStore,
         qqBotVerifySecret,
+        qqBotWebhookUrl,
+        qqBotWebhookSecret,
         vip2faMasterKey,
         qqVipGroupId,
         qqVipGroupName,
@@ -150,6 +161,8 @@ export default {
       handlerToken = token;
       handlerLeaseJwk = supporterLeasePrivateJwk;
       handlerQqBotSecret = qqBotVerifySecret;
+      handlerQqBotWebhookUrl = qqBotWebhookUrl;
+      handlerQqBotWebhookSecret = qqBotWebhookSecret;
       handlerVip2faKey = vip2faMasterKey;
       handlerImageStore = imageStore;
       handlerUpdateStore = updateStore;

@@ -2,7 +2,7 @@
 // 采用标准 class 形态（不静态导入 cloudflare:workers），兼顾 Cloudflare Workers 与 Node.js 离线单测导入。
 import { initQqVipSchema, runQqVipOp } from "./qq_vip_logic.js";
 
-const VALID_OPS = new Set(["issue", "reserve", "commit", "release", "member_status", "admin_lookup", "admin_rebind", "admin_revoke"]);
+const VALID_OPS = new Set(["issue", "reserve", "commit", "release", "member_status", "offline_2fa_sync", "admin_lookup", "admin_rebind", "admin_revoke"]);
 
 function jsonResp(status, body) {
   return new Response(JSON.stringify(body), {

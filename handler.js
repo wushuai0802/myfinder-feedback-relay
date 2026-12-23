@@ -61,7 +61,9 @@ const UPDATE_MANIFEST_404_TTL = 30 * 1000;
 const UPDATE_MANIFEST_FILES = Object.freeze({
   "latest.json": Object.freeze({ contentType: "application/json; charset=utf-8", maxBytes: 262144 }),
   "latest.json.sig": Object.freeze({ contentType: "application/octet-stream", maxBytes: 16384 }),
+  "latest.signed.json": Object.freeze({ contentType: "application/json; charset=utf-8", maxBytes: 393216 }),
 });
+const UPDATE_SIGNED_BUNDLE_NAME = "latest.signed.json";
 const SPONSOR_UPDATE_PREFIX = "/update/v2/sponsor/";
 const SPONSOR_PACKAGE_KEY_PREFIX = "update/v2/packages/";
 const SUPPORTER_ACTIVATE_PATH = "/supporter/v1/activate";
@@ -71,6 +73,7 @@ const SUPPORTER_QQ_BOT_RESERVE_PATH = "/supporter/v1/qq-bot/reserve";
 const SUPPORTER_QQ_BOT_COMMIT_PATH = "/supporter/v1/qq-bot/commit";
 const SUPPORTER_QQ_BOT_RELEASE_PATH = "/supporter/v1/qq-bot/release";
 const SUPPORTER_QQ_BOT_MEMBER_STATUS_PATH = "/supporter/v1/qq-bot/member-status";
+const SUPPORTER_QQ_BOT_OFFLINE_2FA_SYNC_PATH = "/supporter/v1/qq-bot/offline-2fa-sync";
 const SUPPORTER_QQ_BOT_ADMIN_LOOKUP_PATH = "/supporter/v1/qq-bot/admin/lookup";
 const SUPPORTER_QQ_BOT_ADMIN_REBIND_PATH = "/supporter/v1/qq-bot/admin/rebind";
 const SUPPORTER_QQ_BOT_ADMIN_REVOKED_PATH = "/supporter/v1/qq-bot/admin/revoke";
@@ -873,6 +876,8 @@ export function createHandler({
   sponsorAddressHourLimit = DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT,
   qqVipStore = null,
   qqBotVerifySecret = null,
+  qqBotWebhookUrl = "",
+  qqBotWebhookSecret = "",
   vip2faMasterKey = "",
   qqVipGroupId = DEFAULT_QQ_VIP_GROUP_ID,
   qqVipGroupName = DEFAULT_QQ_VIP_GROUP_NAME,
@@ -881,6 +886,8 @@ export function createHandler({
   if (typeof token === "string") token = token.trim();
   if (typeof feishuWebhookSecret === "string") feishuWebhookSecret = feishuWebhookSecret.trim();
   if (typeof qqBotVerifySecret === "string") qqBotVerifySecret = qqBotVerifySecret.trim();
+  const normalizedQqBotWebhookUrl = typeof qqBotWebhookUrl === "string" ? qqBotWebhookUrl.trim().replace(/\/+$/, "") : "";
+  const normalizedQqBotWebhookSecret = typeof qqBotWebhookSecret === "string" ? qqBotWebhookSecret.trim() : "";
   const normalizedVip2faMasterKey = typeof vip2faMasterKey === "string" ? vip2faMasterKey.trim() : "";
   const BASE32_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   function base32Encode(bytes) {
@@ -1930,6 +1937,158 @@ export function createHandler({
     return null;
   }
 
+  function decodeBase64Bytes(b64, maxBytes) {
+    if (typeof b64 !== "string") return null;
+    const clean = b64.trim();
+    if (!clean || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+    try {
+      const binary = atob(clean);
+      if (binary.length === 0 || binary.length > maxBytes) return null;
+      const out = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  function parseSignedManifestEnvelope(bytes) {
+    if (!bytes || bytes.byteLength === 0) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== 1) return null;
+    const manifestBytes = decodeBase64Bytes(parsed.manifest_b64, UPDATE_MANIFEST_FILES["latest.json"].maxBytes);
+    const sigBytes = decodeBase64Bytes(parsed.sig_b64, UPDATE_MANIFEST_FILES["latest.json.sig"].maxBytes);
+    if (!manifestBytes || !sigBytes) return null;
+    return { manifestBytes, sigBytes };
+  }
+
+  function deriveBundlePartETag(bundleEtag, suffix) {
+    if (typeof bundleEtag !== "string" || !bundleEtag) return null;
+    const raw = bundleEtag.trim();
+    const isWeak = /^W\//i.test(raw);
+    const inner = (isWeak ? raw.slice(2) : raw).replace(/^"+|"+$/g, "");
+    if (!inner) return null;
+    return `${isWeak ? "W/" : ""}"${inner}-${suffix}"`;
+  }
+
+  async function fetchUpdateManifestObject(targetName, isHead, context, at) {
+    const spec = UPDATE_MANIFEST_FILES[targetName];
+    const r2Key = `${UPDATE_MANIFEST_KEY_PREFIX}${targetName}`;
+    const negExp = updateMem404.get(r2Key);
+    if (negExp !== undefined) {
+      if (negExp > at) return { status: 404 };
+      updateMem404.delete(r2Key);
+    }
+    const memEntry = updateMemCache.get(r2Key);
+    if (memEntry) {
+      if (memEntry.expires > at) {
+        return {
+          status: 200,
+          bytes: memEntry.bytes,
+          headers: memEntry.headers,
+          etag: memEntry.etag,
+          size: memEntry.bytes.byteLength,
+          fromHead: false,
+        };
+      }
+      updateMemCache.delete(r2Key);
+    }
+
+    const cacheKey = new Request(`https://update-cache.internal${UPDATE_MANIFEST_PREFIX}${targetName}`, { method: "GET" });
+    if (effectiveUpdateCache && typeof effectiveUpdateCache.match === "function") {
+      let cached = null;
+      try { cached = await effectiveUpdateCache.match(cacheKey); } catch { cached = null; }
+      if (cached) {
+        if (cached.status === 404) {
+          if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+          return { status: 404 };
+        }
+        if (cached.status === 200) {
+          const cachedHeaders = new Headers(cached.headers);
+          const cachedEtag = cachedHeaders.get("etag");
+          if (isHead) {
+            if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
+            const sizeHdr = cachedHeaders.get("content-length");
+            return {
+              status: 200,
+              headers: cachedHeaders,
+              etag: cachedEtag,
+              size: sizeHdr && /^\d+$/.test(sizeHdr) ? Number(sizeHdr) : undefined,
+              fromHead: true,
+            };
+          }
+          const bytes = new Uint8Array(await cached.arrayBuffer());
+          return {
+            status: 200,
+            bytes,
+            headers: cachedHeaders,
+            etag: cachedEtag,
+            size: bytes.byteLength,
+            fromHead: false,
+          };
+        }
+      }
+    }
+
+    let object;
+    try {
+      object = isHead && typeof effectiveUpdateStore.head === "function"
+        ? await effectiveUpdateStore.head(r2Key) : await effectiveUpdateStore.get(r2Key);
+    } catch {
+      throw new RelayError("update_manifest", 0, "storage");
+    }
+    if (!object) {
+      updateMem404.set(r2Key, now() + UPDATE_MANIFEST_404_TTL);
+      if (effectiveUpdateCache && typeof effectiveUpdateCache.put === "function") {
+        scheduleBackground(context, effectiveUpdateCache.put(cacheKey, new Response(null, {
+          status: 404,
+          headers: { "Cache-Control": UPDATE_MANIFEST_NOT_FOUND_CACHE_CONTROL },
+        })));
+      }
+      return { status: 404 };
+    }
+    if (Number.isSafeInteger(object.size) && object.size > spec.maxBytes) {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      throw new RelayError("update_manifest", 0, "too_large");
+    }
+
+    const etag = object.httpEtag || (typeof object.etag === "string" && object.etag ? `"${object.etag.replace(/^"+|"+$/g, "")}"` : null);
+    if (isHead) {
+      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
+      const headHeaders = {
+        "Content-Type": spec.contentType,
+        "Cache-Control": UPDATE_MANIFEST_CACHE_CONTROL,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        ...(etag ? { ETag: etag } : {}),
+        ...(Number.isSafeInteger(object.size) && object.size >= 0 ? { "Content-Length": String(object.size) } : {}),
+      };
+      return { status: 200, headers: headHeaders, etag, size: object.size, fromHead: true };
+    }
+
+    const bytes = await readR2BoundedBytes(object, spec.maxBytes, "update_manifest");
+    if (bytes === null) return { status: 404 };
+    const headers = {
+      "Content-Type": spec.contentType,
+      "Cache-Control": UPDATE_MANIFEST_CACHE_CONTROL,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Content-Length": String(bytes.byteLength),
+      ...(etag ? { ETag: etag } : {}),
+    };
+    const storedBytes = new Uint8Array(bytes);
+    updateMemCache.set(r2Key, { bytes: storedBytes, headers, etag, expires: now() + UPDATE_MANIFEST_MEM_TTL });
+    if (effectiveUpdateCache && typeof effectiveUpdateCache.put === "function") {
+      scheduleBackground(context, effectiveUpdateCache.put(cacheKey, new Response(storedBytes, { status: 200, headers })));
+    }
+    return { status: 200, bytes: storedBytes, headers, etag, size: storedBytes.byteLength, fromHead: false };
+  }
+
   async function serveUpdateManifest(request, info, rawName, context = {}) {
     if (!Object.prototype.hasOwnProperty.call(UPDATE_MANIFEST_FILES, rawName)) {
       return error(404, "invalid");
@@ -1946,109 +2105,50 @@ export function createHandler({
     const reservation = reserveManifestRead(key, at);
     if (reservation.retry) return limited(reservation.retry);
 
-    const r2Key = `${UPDATE_MANIFEST_KEY_PREFIX}${rawName}`;
-    const negExp = updateMem404.get(r2Key);
-    if (negExp !== undefined) {
-      if (negExp > at) return error(404, "invalid");
-      updateMem404.delete(r2Key);
-    }
-    const memEntry = updateMemCache.get(r2Key);
-    if (memEntry) {
-      if (memEntry.expires > at) {
-        if (matchesETag(request.headers.get("if-none-match"), memEntry.etag)) {
-          return new Response(null, { status: 304, headers: memEntry.headers });
-        }
-        if (request.method === "HEAD") {
-          return new Response(null, { status: 200, headers: memEntry.headers });
-        }
-        return new Response(memEntry.bytes, { status: 200, headers: memEntry.headers });
-      }
-      updateMemCache.delete(r2Key);
-    }
+    const isHead = request.method === "HEAD";
+    const ifNoneMatch = request.headers.get("if-none-match");
 
-    const cacheKey = new Request(`https://update-cache.internal${UPDATE_MANIFEST_PREFIX}${rawName}`, { method: "GET" });
-    if (effectiveUpdateCache && typeof effectiveUpdateCache.match === "function") {
-      let cached = null;
-      try { cached = await effectiveUpdateCache.match(cacheKey); } catch { cached = null; }
-      if (cached) {
-        if (cached.status === 404) {
-          if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
-          return error(404, "invalid");
-        }
-        if (cached.status === 200) {
-          const cachedHeaders = new Headers(cached.headers);
-          const cachedEtag = cachedHeaders.get("etag");
-          if (matchesETag(request.headers.get("if-none-match"), cachedEtag)) {
-            if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
-            return new Response(null, { status: 304, headers: cachedHeaders });
+    // 优先通过单对象原子包 latest.signed.json 拆出 latest.json / latest.json.sig，避免双对象错窗。
+    if (rawName === "latest.json" || rawName === "latest.json.sig") {
+      let bundle = null;
+      try {
+        bundle = await fetchUpdateManifestObject(UPDATE_SIGNED_BUNDLE_NAME, false, context, at);
+      } catch {
+        bundle = null;
+      }
+      if (bundle && bundle.status === 200 && bundle.bytes) {
+        const unpacked = parseSignedManifestEnvelope(bundle.bytes);
+        if (unpacked) {
+          const partBytes = rawName === "latest.json" ? unpacked.manifestBytes : unpacked.sigBytes;
+          const partEtag = deriveBundlePartETag(bundle.etag, rawName === "latest.json" ? "m" : "s");
+          const partHeaders = {
+            "Content-Type": spec.contentType,
+            "Cache-Control": UPDATE_MANIFEST_CACHE_CONTROL,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Content-Length": String(partBytes.byteLength),
+            ...(partEtag ? { ETag: partEtag } : {}),
+          };
+          if (matchesETag(ifNoneMatch, partEtag)) {
+            return new Response(null, { status: 304, headers: partHeaders });
           }
-          if (request.method === "HEAD") {
-            if (cached.body && typeof cached.body.cancel === "function") void cached.body.cancel().catch(() => {});
-            return new Response(null, { status: 200, headers: cachedHeaders });
+          if (isHead) {
+            return new Response(null, { status: 200, headers: partHeaders });
           }
-          return new Response(cached.body, { status: 200, headers: cachedHeaders });
+          return new Response(partBytes, { status: 200, headers: partHeaders });
         }
       }
     }
 
-    let object;
-    try {
-      object = request.method === "HEAD" && typeof effectiveUpdateStore.head === "function"
-        ? await effectiveUpdateStore.head(r2Key) : await effectiveUpdateStore.get(r2Key);
-    } catch {
-      throw new RelayError("update_manifest", 0, "storage");
+    const result = await fetchUpdateManifestObject(rawName, isHead, context, at);
+    if (result.status === 404) return error(404, "invalid");
+    if (matchesETag(ifNoneMatch, result.etag)) {
+      return new Response(null, { status: 304, headers: result.headers });
     }
-    if (!object) {
-      updateMem404.set(r2Key, now() + UPDATE_MANIFEST_404_TTL);
-      if (effectiveUpdateCache && typeof effectiveUpdateCache.put === "function") {
-        scheduleBackground(context, effectiveUpdateCache.put(cacheKey, new Response(null, {
-          status: 404,
-          headers: { "Cache-Control": UPDATE_MANIFEST_NOT_FOUND_CACHE_CONTROL },
-        })));
-      }
-      return error(404, "invalid");
+    if (isHead) {
+      return new Response(null, { status: 200, headers: result.headers });
     }
-    if (Number.isSafeInteger(object.size) && object.size > spec.maxBytes) {
-      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
-      throw new RelayError("update_manifest", 0, "too_large");
-    }
-
-    const etag = object.httpEtag || (typeof object.etag === "string" && object.etag ? `"${object.etag.replace(/^"+|"+$/g, "")}"` : null);
-    if (request.method === "HEAD") {
-      if (object.body && typeof object.body.cancel === "function") void object.body.cancel().catch(() => {});
-      const headHeaders = {
-        "Content-Type": spec.contentType,
-        "Cache-Control": UPDATE_MANIFEST_CACHE_CONTROL,
-        "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "default-src 'none'; sandbox",
-        ...(etag ? { ETag: etag } : {}),
-        ...(Number.isSafeInteger(object.size) && object.size >= 0 ? { "Content-Length": String(object.size) } : {}),
-      };
-      if (matchesETag(request.headers.get("if-none-match"), etag)) {
-        return new Response(null, { status: 304, headers: headHeaders });
-      }
-      return new Response(null, { status: 200, headers: headHeaders });
-    }
-
-    const bytes = await readR2BoundedBytes(object, spec.maxBytes, "update_manifest");
-    if (bytes === null) return error(404, "invalid");
-    const headers = {
-      "Content-Type": spec.contentType,
-      "Cache-Control": UPDATE_MANIFEST_CACHE_CONTROL,
-      "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; sandbox",
-      "Content-Length": String(bytes.byteLength),
-      ...(etag ? { ETag: etag } : {}),
-    };
-    if (matchesETag(request.headers.get("if-none-match"), etag)) {
-      return new Response(null, { status: 304, headers });
-    }
-    updateMemCache.set(r2Key, { bytes: new Uint8Array(bytes), headers, etag, expires: now() + UPDATE_MANIFEST_MEM_TTL });
-    const response = new Response(bytes, { status: 200, headers });
-    if (effectiveUpdateCache && typeof effectiveUpdateCache.put === "function") {
-      scheduleBackground(context, effectiveUpdateCache.put(cacheKey, response.clone()));
-    }
-    return response;
+    return new Response(result.bytes, { status: 200, headers: result.headers });
   }
 
   function resolvePackageEtag(obj, totalSize) {
@@ -2791,6 +2891,93 @@ export function createHandler({
       if (result?.maskedQq) body.maskedQq = result.maskedQq;
       return json(Number.isInteger(result?.status) ? result.status : 503, body, { "Cache-Control": "no-store" });
     }
+    if ((op === "revoke" || op === "rebind") && normalizedQqBotWebhookUrl && normalizedQqBotWebhookSecret) {
+      const targetPath = op === "revoke" ? "/myfinder-vip/v1/offline-2fa/revoke" : "/myfinder-vip/v1/offline-2fa/unbind";
+      const hookBody = op === "revoke"
+        ? (result.offlineTag ? { schema: 1, tag: result.offlineTag, reason: "worker_admin_revoke" } : null)
+        : ((result.offlineTag || result.entitlementId)
+          ? {
+              schema: 1,
+              ...(result.offlineTag ? { tag: result.offlineTag } : {}),
+              ...(result.entitlementId && /^[A-Za-z0-9:_-]{8,128}$/.test(result.entitlementId) ? { entitlementHash: result.entitlementId } : {}),
+              reason: "worker_admin_rebind",
+            }
+          : null);
+      if (hookBody) {
+        const hookPromise = (async () => {
+          try {
+            const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+            try {
+              await fetchImpl(`${normalizedQqBotWebhookUrl}${targetPath}`, {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${normalizedQqBotWebhookSecret}`,
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify(hookBody),
+                ...(ctrl ? { signal: ctrl.signal } : {}),
+              });
+            } finally {
+              if (timer !== null) clearTimeout(timer);
+            }
+          } catch {
+            // 异步通知失败不阻塞管理操作主响应。
+          }
+        })();
+        scheduleBackground(context, hookPromise);
+      }
+    }
+    return json(200, result, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterQqBotOffline2faSync(request, context = {}) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    const store = context?.qqVipStore || qqVipStore;
+    if (!store || typeof store.offline2faSync !== "function") {
+      return error(503, "qq_vip_unavailable", { "Cache-Control": "no-store" });
+    }
+    const { payload, failure } = await readBoundedJsonObject(request, ["schema", "groupId", "tag", "qqNumber", "tier", "slot", "eventKey"], 2048);
+    if (failure) return failure;
+    if (payload.schema !== 1
+        || String(payload.groupId || "").trim() !== normalizedQqVipGroupId
+        || typeof payload.tag !== "string"
+        || typeof payload.qqNumber !== "string"
+        || typeof payload.tier !== "string"
+        || typeof payload.eventKey !== "string"
+        || !Number.isSafeInteger(payload.slot)
+        || payload.slot <= 0) {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    let result;
+    try {
+      result = await store.offline2faSync({
+        tag: payload.tag.trim().toUpperCase(),
+        qqNumber: payload.qqNumber.trim(),
+        tier: payload.tier.trim().toLowerCase(),
+        slot: payload.slot,
+        eventKey: payload.eventKey.trim(),
+        revokedHashes: {
+          fullSet: Array.from(revokedHashes.fullSet),
+          prefixSet: Array.from(revokedHashes.prefixSet),
+        },
+      });
+    } catch {
+      throw new RelayError("qq_vip_offline_2fa_sync", 503, "storage");
+    }
+    if (!result || !result.ok) {
+      const body = { error: result?.code || "qq_vip_unavailable" };
+      if (result?.maskedQq) body.maskedQq = result.maskedQq;
+      return json(Number.isInteger(result?.status) ? result.status : 503, body, { "Cache-Control": "no-store" });
+    }
     return json(200, result, { "Cache-Control": "no-store" });
   }
 
@@ -3099,6 +3286,9 @@ export function createHandler({
       }
       if (path === SUPPORTER_QQ_BOT_MEMBER_STATUS_PATH) {
         return await handleSupporterQqBotMemberStatus(request, context);
+      }
+      if (path === SUPPORTER_QQ_BOT_OFFLINE_2FA_SYNC_PATH) {
+        return await handleSupporterQqBotOffline2faSync(request, context);
       }
       if (path === SUPPORTER_QQ_BOT_ADMIN_LOOKUP_PATH) {
         return await handleSupporterQqBotAdmin(request, "lookup", context);

@@ -86,6 +86,7 @@ test("serves latest.json and latest.json.sig with exact bytes, headers, and HEAD
   });
 
   // Works even when feedback writes & images are disabled and no GitHub token is configured.
+  // When latest.signed.json is absent, handler checks the bundle once (negative-cached) and falls back to dual objects.
   const headRes = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json", { method: "HEAD" }), ADDRESS);
   assert.equal(headRes.status, 200);
   assert.equal(headRes.headers.get("content-type"), "application/json; charset=utf-8");
@@ -95,12 +96,12 @@ test("serves latest.json and latest.json.sig with exact bytes, headers, and HEAD
   assert.equal(headRes.headers.get("content-length"), String(manifestBytes.byteLength));
   assert.equal((await headRes.arrayBuffer()).byteLength, 0);
   assert.equal(store.headCount, 1);
-  assert.equal(store.getCount, 0);
+  assert.equal(store.getCount, 1);
 
   const getJson = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS);
   assert.equal(getJson.status, 200);
   assert.deepEqual(new Uint8Array(await getJson.arrayBuffer()), manifestBytes);
-  assert.equal(store.getCount, 1);
+  assert.equal(store.getCount, 2);
 
   const getSig = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json.sig"), ADDRESS);
   assert.equal(getSig.status, 200);
@@ -111,7 +112,7 @@ test("serves latest.json and latest.json.sig with exact bytes, headers, and HEAD
   const memJson = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS);
   assert.equal(memJson.status, 200);
   assert.deepEqual(new Uint8Array(await memJson.arrayBuffer()), manifestBytes);
-  assert.equal(store.getCount, 2);
+  assert.equal(store.getCount, 3);
 });
 
 test("rejects unallowlisted paths and unsupported methods with strict 404/405", async () => {
@@ -163,11 +164,11 @@ test("evaluates If-None-Match 304 across memory cache, edge cache, and cold R2 r
   }), ADDRESS, ctx);
   assert.equal(cold304.status, 304);
 
-  // Warm GET populates both memory cache and edge cache
+  // Warm GET populates both memory cache and edge cache (plus negative 404 cache for absent latest.signed.json)
   const warm200 = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS, ctx);
   assert.equal(warm200.status, 200);
   await Promise.all(scheduled);
-  assert.equal(edge.putCount, 1);
+  assert.equal(edge.putCount, 2);
 
   // Memory hit with matching ETag
   const mem304 = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json", {
@@ -184,6 +185,7 @@ test("evaluates If-None-Match 304 across memory cache, edge cache, and cold R2 r
   const edge200 = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS, ctx);
   assert.equal(edge200.status, 200);
   assert.deepEqual(new Uint8Array(await edge200.arrayBuffer()), jsonBytes);
+  // Cold read fetched latest.signed.json (404 cached in edge) + latest.json (200 cached in edge)
   assert.equal(store.getCount, 2);
 });
 
@@ -196,13 +198,14 @@ test("caches missing manifest 404 briefly then refreshes after negative TTL", as
   assert.equal(miss1.status, 404);
   const miss2 = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS);
   assert.equal(miss2.status, 404);
-  assert.equal(store.getCount, 1);
+  // 1 miss for latest.signed.json + 1 miss for latest.json (both negative-cached for 30s)
+  assert.equal(store.getCount, 2);
 
   store.seed("update/v2/latest.json", new TextEncoder().encode("{\"seq\":1}"));
   clock += 31 * 1000;
   const hit = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS);
   assert.equal(hit.status, 200);
-  assert.equal(store.getCount, 2);
+  assert.equal(store.getCount, 4);
 });
 
 test("fails closed on oversized R2 manifest/signature or storage failure without caching failures", async (t) => {
@@ -253,4 +256,58 @@ test("enforces independent 60/min rate limit on update manifest reads without co
   clock += 60 * 1000;
   const recovered = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS);
   assert.equal(recovered.status, 200);
+});
+
+test("serves latest.signed.json atomically and splits latest.json / latest.json.sig from the same cached bundle", async () => {
+  const store = fakeManifestR2();
+  const edge = fakeEdgeCache();
+  const manifestBytes = new TextEncoder().encode(JSON.stringify({ schema: 2, app_id: "myfinder-device-battery", seq: 77 }));
+  const sigBytes = Uint8Array.from([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03]);
+  const bundleBytes = new TextEncoder().encode(JSON.stringify({
+    schema: 1,
+    manifest_b64: Buffer.from(manifestBytes).toString("base64"),
+    sig_b64: Buffer.from(sigBytes).toString("base64"),
+  }));
+  store.seed("update/v2/latest.signed.json", bundleBytes, { etag: "bundle-77" });
+  // Seed stale legacy objects to prove legacy paths read atomically from latest.signed.json instead.
+  store.seed("update/v2/latest.json", new TextEncoder().encode("{\"seq\":1}"), { etag: "stale-1" });
+  store.seed("update/v2/latest.json.sig", Uint8Array.from([0x00]), { etag: "stale-s" });
+
+  const scheduled = [];
+  const handler = createHandler({
+    imageStore: store,
+    updateCache: edge,
+    now: () => NOW,
+  });
+  const ctx = { waitUntil(p) { scheduled.push(p); } };
+
+  const resBundle = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.signed.json"), ADDRESS, ctx);
+  assert.equal(resBundle.status, 200);
+  assert.deepEqual(new Uint8Array(await resBundle.arrayBuffer()), bundleBytes);
+  assert.equal(resBundle.headers.get("etag"), "\"bundle-77\"");
+
+  const resJson = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json"), ADDRESS, ctx);
+  assert.equal(resJson.status, 200);
+  assert.deepEqual(new Uint8Array(await resJson.arrayBuffer()), manifestBytes);
+  assert.equal(resJson.headers.get("etag"), "\"bundle-77-m\"");
+
+  const resSig = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json.sig"), ADDRESS, ctx);
+  assert.equal(resSig.status, 200);
+  assert.deepEqual(new Uint8Array(await resSig.arrayBuffer()), sigBytes);
+  assert.equal(resSig.headers.get("etag"), "\"bundle-77-s\"");
+
+  const headJson = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json", { method: "HEAD" }), ADDRESS, ctx);
+  assert.equal(headJson.status, 200);
+  assert.equal(headJson.headers.get("content-length"), String(manifestBytes.byteLength));
+  assert.equal((await headJson.arrayBuffer()).byteLength, 0);
+
+  const res304 = await handler(new Request("https://fb.ugnas.cc/update/v2/latest.json", {
+    headers: { "If-None-Match": "\"bundle-77-m\"" },
+  }), ADDRESS, ctx);
+  assert.equal(res304.status, 304);
+
+  await Promise.all(scheduled);
+  // Only ONE R2 get for latest.signed.json served all five requests.
+  assert.equal(store.getCount, 1);
+  assert.equal(store.headCount, 0);
 });

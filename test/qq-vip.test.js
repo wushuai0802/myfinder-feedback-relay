@@ -660,3 +660,142 @@ test("offline2fa derives exact golden vector across activate, qq-join-code, and 
   assert.equal(badAct.status, 401);
   assert.equal("offline2fa" in (await badAct.json()), false);
 });
+
+test("offline-2fa-sync prevents dual-QQ binding, merges into online issue, triggers webhook on admin revoke/rebind, and keeps expired reservation committable within 24h", async () => {
+  let clock = BASE_NOW;
+  const rsa = await generateRsaPair();
+  const r2 = fakeR2();
+  const store = createInMemoryQqVipStore({ now: () => clock });
+  const webhookCalls = [];
+  const scheduled = [];
+  const ctx = { waitUntil(p) { scheduled.push(p); } };
+  const botHeaders = { Authorization: `Bearer ${BOT_SECRET}` };
+  const hookSecret = "b".repeat(64);
+
+  const tok = await signSupporterToken(rsa.privateKey, {
+    v: 1, app: "myfinder-device-battery", nick: "跨通道测试", tier: "coffee", jti: "sup-cross-1",
+  });
+  const tokHash = sha256Hex(tok);
+  const tag = "C" + tokHash.slice(0, 10).toUpperCase();
+
+  const handler = createHandler({
+    updateStore: r2,
+    now: () => clock,
+    supporterPublicJwk: rsa.publicJwk,
+    qqVipStore: store,
+    qqBotVerifySecret: BOT_SECRET,
+    qqBotWebhookUrl: "https://bot.internal:5140/",
+    qqBotWebhookSecret: hookSecret,
+    qqVipGroupId: GROUP_ID,
+    qqVipGroupName: "my finder VIP",
+    qqVipCodeTtlSeconds: 1800,
+    fetch: async (url, init) => {
+      webhookCalls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  // 1) Offline 2FA sync creates placeholder binding for 100010 (idempotent on replay)
+  const sync1 = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/offline-2fa-sync", {
+    schema: 1, groupId: GROUP_ID, tag, qqNumber: "100010", tier: "coffee", slot: 100, eventKey: "evt-1",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(sync1.status, 200);
+  const sync1Body = await sync1.json();
+  assert.equal(sync1Body.entitlementId, `tag:${tag}`);
+  assert.equal(sync1Body.joinCount, 1);
+
+  const syncDup = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/offline-2fa-sync", {
+    schema: 1, groupId: GROUP_ID, tag, qqNumber: "100010", tier: "coffee", slot: 100, eventKey: "evt-1",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(syncDup.status, 200);
+  assert.equal((await syncDup.json()).idempotent, true);
+
+  // Different QQ via offline sync is rejected (409)
+  const syncConflict = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/offline-2fa-sync", {
+    schema: 1, groupId: GROUP_ID, tag, qqNumber: "100020", tier: "coffee", slot: 101, eventKey: "evt-2",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(syncConflict.status, 409);
+  assert.equal((await syncConflict.json()).error, "qq_already_bound");
+
+  // Online issue with DIFFERENT QQ is rejected because offline placeholder already bound 100010
+  const issueOther = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", {
+    schema: 1, token: tok, deviceId: "", qqNumber: "100020",
+  }), ADDRESS, ctx);
+  assert.equal(issueOther.status, 403);
+  assert.equal((await issueOther.json()).error, "qq_already_bound");
+
+  // Online issue with SAME QQ merges placeholder (join_count preserved) and issues code
+  const issueSame = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", {
+    schema: 1, token: tok, deviceId: "", qqNumber: "100010",
+  }), ADDRESS, ctx);
+  assert.equal(issueSame.status, 200);
+  const code1 = (await issueSame.json()).joinCode;
+  assert.equal(store._debug.bindings.has(`tag:${tag}`), false);
+  assert.equal(store._debug.bindings.get("jti:sup-cross-1").join_count, 1);
+  assert.equal(store._debug.bindings.get("jti:sup-cross-1").offline_tag, tag);
+
+  // 2) P1-17: Reserve code1, advance 6 min, re-issue marks code1 expired WITHOUT dropping reservation_id.
+  const res1 = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/reserve", {
+    schema: 1, groupId: GROUP_ID, code: code1, qqNumber: "100010", flag: "flag-p117",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(res1.status, 200);
+
+  clock += 6 * 60 * 1000;
+  const issue2 = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", {
+    schema: 1, token: tok, deviceId: "", qqNumber: "100010",
+  }), ADDRESS, ctx);
+  assert.equal(issue2.status, 200);
+  assert.equal(store._debug.codes.get(code1).status, "expired");
+  assert.equal(store._debug.codes.get(code1).reservation_id, "flag-p117");
+
+  // Wrong flag still gets 409 reservation_mismatch
+  const badCommit = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/commit", {
+    schema: 1, groupId: GROUP_ID, code: code1, qqNumber: "100010", flag: "flag-other",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(badCommit.status, 409);
+  assert.equal((await badCommit.json()).error, "reservation_mismatch");
+
+  // Original flag can still commit within 24h window
+  const okCommit = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/commit", {
+    schema: 1, groupId: GROUP_ID, code: code1, qqNumber: "100010", flag: "flag-p117",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(okCommit.status, 200);
+  assert.equal((await okCommit.json()).joinCount, 2);
+
+  // Separate code past 25h gets 410 code_expired
+  const code2 = (await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", {
+    schema: 1, token: tok, deviceId: "", qqNumber: "100010",
+  }), ADDRESS, ctx).then((r) => r.json())).joinCode;
+  await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/reserve", {
+    schema: 1, groupId: GROUP_ID, code: code2, qqNumber: "100010", flag: "flag-25h",
+  }, botHeaders), ADDRESS, ctx);
+  clock += 25 * 60 * 60 * 1000;
+  const expiredCommit = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/commit", {
+    schema: 1, groupId: GROUP_ID, code: code2, qqNumber: "100010", flag: "flag-25h",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(expiredCommit.status, 410);
+  assert.equal((await expiredCommit.json()).error, "code_expired");
+
+  // 3) Admin rebind & revoke return offlineTag and dispatch background webhook calls
+  const rebindRes = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/admin/rebind", {
+    schema: 1, groupId: GROUP_ID, entitlementId: "jti:sup-cross-1", oldQqNumber: "100010", newQqNumber: "100099",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(rebindRes.status, 200);
+  const rebindBody = await rebindRes.json();
+  assert.equal(rebindBody.offlineTag, tag);
+
+  const revokeRes = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/admin/revoke", {
+    schema: 1, groupId: GROUP_ID, entitlementId: "jti:sup-cross-1", qqNumber: "100099", reason: "test_revoke",
+  }, botHeaders), ADDRESS, ctx);
+  assert.equal(revokeRes.status, 200);
+  const revokeBody = await revokeRes.json();
+  assert.equal(revokeBody.offlineTag, tag);
+
+  await Promise.all(scheduled);
+  assert.equal(webhookCalls.length, 2);
+  assert.equal(webhookCalls[0].url, "https://bot.internal:5140/myfinder-vip/v1/offline-2fa/unbind");
+  assert.equal(webhookCalls[0].headers.Authorization, `Bearer ${hookSecret}`);
+  assert.equal(webhookCalls[0].body.tag, tag);
+  assert.equal(webhookCalls[1].url, "https://bot.internal:5140/myfinder-vip/v1/offline-2fa/revoke");
+  assert.equal(webhookCalls[1].body.tag, tag);
+});

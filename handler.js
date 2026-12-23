@@ -807,6 +807,7 @@ export function createHandler({
   sponsorAddressHourLimit = DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT,
   qqVipStore = null,
   qqBotVerifySecret = null,
+  vip2faMasterKey = "",
   qqVipGroupId = DEFAULT_QQ_VIP_GROUP_ID,
   qqVipGroupName = DEFAULT_QQ_VIP_GROUP_NAME,
   qqVipCodeTtlSeconds = DEFAULT_QQ_VIP_CODE_TTL_SECONDS,
@@ -814,6 +815,62 @@ export function createHandler({
   if (typeof token === "string") token = token.trim();
   if (typeof feishuWebhookSecret === "string") feishuWebhookSecret = feishuWebhookSecret.trim();
   if (typeof qqBotVerifySecret === "string") qqBotVerifySecret = qqBotVerifySecret.trim();
+  const normalizedVip2faMasterKey = typeof vip2faMasterKey === "string" ? vip2faMasterKey.trim() : "";
+  const BASE32_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  function base32Encode(bytes) {
+    let bits = 0;
+    let value = 0;
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+      value = (value << 8) | bytes[i];
+      bits += 8;
+      while (bits >= 5) {
+        out += BASE32_ALPHA[(value >>> (bits - 5)) & 31];
+        bits -= 5;
+      }
+    }
+    if (bits > 0) out += BASE32_ALPHA[(value << (5 - bits)) & 31];
+    return out;
+  }
+  function offline2faTierPrefix(tier) {
+    const t = String(tier || "").trim().toLowerCase();
+    if (t === "founder") return "F";
+    if (t === "coffee") return "C";
+    return "S";
+  }
+  let vip2faHmacKeyPromise = null;
+  function getVip2faHmacKey() {
+    if (!normalizedVip2faMasterKey || normalizedVip2faMasterKey.length < 32) return Promise.resolve(null);
+    if (!vip2faHmacKeyPromise) {
+      vip2faHmacKeyPromise = globalThis.crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(normalizedVip2faMasterKey),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      ).catch(() => {
+        vip2faHmacKeyPromise = null;
+        return null;
+      });
+    }
+    return vip2faHmacKeyPromise;
+  }
+  async function deriveOffline2fa(tokenHash, tier) {
+    const hmacKey = await getVip2faHmacKey();
+    if (!hmacKey || typeof tokenHash !== "string" || !/^[0-9a-f]{10,}$/i.test(tokenHash.trim())) return null;
+    const tag = offline2faTierPrefix(tier) + tokenHash.trim().slice(0, 10).toUpperCase();
+    const mac = new Uint8Array(await globalThis.crypto.subtle.sign(
+      "HMAC",
+      hmacKey,
+      new TextEncoder().encode(`mf-qq-2fa:v1|${tag}`),
+    ));
+    return {
+      tag,
+      secret: base32Encode(mac.subarray(0, 20)),
+      groupId: normalizedQqVipGroupId,
+      groupName: normalizedQqVipGroupName,
+    };
+  }
   const normalizedQqVipGroupId = typeof qqVipGroupId === "string" && qqVipGroupId.trim()
     ? qqVipGroupId.trim() : DEFAULT_QQ_VIP_GROUP_ID;
   const normalizedQqVipGroupName = typeof qqVipGroupName === "string" && qqVipGroupName.trim()
@@ -2188,13 +2245,16 @@ export function createHandler({
       bound_at: nowIso,
       key_id: SUPPORTER_LEASE_KEY_ID,
     });
-    return json(200, {
+    const offline2fa = await deriveOffline2fa(auth.tokenHash, auth.tier);
+    const respBody = {
       schema: 1,
       lease,
       usedDevices: finalDevices.length,
       maxDevices: effectiveMax,
       alreadyBound,
-    }, { "Cache-Control": "no-store" });
+    };
+    if (offline2fa) respBody.offline2fa = offline2fa;
+    return json(200, respBody, { "Cache-Control": "no-store" });
   }
 
   async function handleSupporterDeactivate(request, info) {
@@ -2365,7 +2425,8 @@ export function createHandler({
       if (result?.maskedQq) body.maskedQq = result.maskedQq;
       return json(st, body, { "Cache-Control": "no-store" });
     }
-    return json(200, {
+    const offline2fa = await deriveOffline2fa(auth.tokenHash, auth.tier);
+    const respBody = {
       schema: 1,
       groupId: normalizedQqVipGroupId,
       groupName: normalizedQqVipGroupName,
@@ -2378,7 +2439,9 @@ export function createHandler({
       ttlSeconds: result.ttlSeconds,
       alreadyBound: Boolean(result.alreadyBound),
       reboundBeforeJoin: Boolean(result.reboundBeforeJoin),
-    }, { "Cache-Control": "no-store" });
+    };
+    if (offline2fa) respBody.offline2fa = offline2fa;
+    return json(200, respBody, { "Cache-Control": "no-store" });
   }
 
   async function handleSupporterQqBotOp(request, op, context = {}) {
@@ -2639,13 +2702,16 @@ export function createHandler({
     if (!auth.ok) {
       return error(auth.status, auth.code, { "Cache-Control": "no-store" });
     }
-    return json(200, {
+    const offline2fa = await deriveOffline2fa(auth.tokenHash, auth.tier);
+    const respBody = {
       schema: 1,
       number: payload.number,
       token: rec.token,
       tier: auth.tier,
       nick: auth.nick,
-    }, { "Cache-Control": "no-store" });
+    };
+    if (offline2fa) respBody.offline2fa = offline2fa;
+    return json(200, respBody, { "Cache-Control": "no-store" });
   }
 
   async function supplement(payload, info, requestUrl) {

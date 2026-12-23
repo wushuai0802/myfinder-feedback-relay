@@ -7,6 +7,7 @@ let configKey = "";
 let handlerToken;
 let handlerLeaseJwk;
 let handlerQqBotSecret;
+let handlerVip2faKey;
 let handlerImageStore;
 let handlerUpdateStore;
 
@@ -77,6 +78,8 @@ export default {
     const qqVipGroupName = typeof env.QQ_VIP_GROUP_NAME === "string" && env.QQ_VIP_GROUP_NAME.trim()
       ? env.QQ_VIP_GROUP_NAME.trim() : "my finder VIP";
     const qqVipCodeTtlSeconds = parseEnvNonNegativeInt(env.QQ_VIP_CODE_TTL_SECONDS);
+    const vip2faMasterKey = typeof env.VIP_2FA_MASTER_KEY === "string"
+      ? env.VIP_2FA_MASTER_KEY.trim() : "";
     const qqVipNamespace = env.QQ_VIP_REGISTRY || null;
     const imageCache = typeof globalThis.caches !== "undefined" && globalThis.caches?.default
       ? globalThis.caches.default : null;
@@ -105,12 +108,13 @@ export default {
       sponsorFounderHourLimit ?? "",
       sponsorAddressHourLimit ?? "",
       qqBotVerifySecret ? "qb" : "-",
+      vip2faMasterKey ? "2fa" : "-",
       qqVipGroupId,
       qqVipGroupName,
       qqVipCodeTtlSeconds ?? "",
       imageCache ? "c" : "-",
     ].join("|");
-    if (!handler || key !== configKey || token !== handlerToken || supporterLeasePrivateJwk !== handlerLeaseJwk || qqBotVerifySecret !== handlerQqBotSecret || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
+    if (!handler || key !== configKey || token !== handlerToken || supporterLeasePrivateJwk !== handlerLeaseJwk || qqBotVerifySecret !== handlerQqBotSecret || vip2faMasterKey !== handlerVip2faKey || imageStore !== handlerImageStore || updateStore !== handlerUpdateStore) {
       handler = createHandler({
         token,
         repo: env.FEEDBACK_REPO || undefined,
@@ -122,6 +126,7 @@ export default {
         imageCache,
         updateStore,
         qqBotVerifySecret,
+        vip2faMasterKey,
         qqVipGroupId,
         qqVipGroupName,
         ...(qqVipCodeTtlSeconds === undefined ? {} : { qqVipCodeTtlSeconds }),
@@ -145,6 +150,7 @@ export default {
       handlerToken = token;
       handlerLeaseJwk = supporterLeasePrivateJwk;
       handlerQqBotSecret = qqBotVerifySecret;
+      handlerVip2faKey = vip2faMasterKey;
       handlerImageStore = imageStore;
       handlerUpdateStore = updateStore;
     }

@@ -597,3 +597,66 @@ test("publicComments redacts leaked MF-SUP1 tokens in /feedback/replies", async 
   assert.equal(txt.includes("MF-SUP1."), false);
   assert.equal(txt.includes("一键领取"), true);
 });
+
+test("offline2fa derives exact golden vector across activate, qq-join-code, and claim-vault/fetch", async () => {
+  const TEST_MK = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+  const rsaPair = await generateRsaPair();
+  const leasePair = await webcrypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const leasePrivateJwk = await webcrypto.subtle.exportKey("jwk", leasePair.privateKey);
+  const tok = await signSupporterToken(rsaPair.privateKey, {
+    v: 1, app: "myfinder-device-battery", nick: "离线兜底友", tier: "coffee", jti: "sup-2fa-golden", max_dev: 3,
+  });
+  const tokHash = sha256Hex(tok);
+  const expectedTag = "C" + tokHash.slice(0, 10).toUpperCase();
+  const { createHmac } = await import("node:crypto");
+  const ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const b32 = (bytes) => {
+    let bits = 0, val = 0, out = "";
+    for (const b of bytes) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += ALPHA[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+    if (bits > 0) out += ALPHA[(val << (5 - bits)) & 31];
+    return out;
+  };
+  const expectedSecret = b32(createHmac("sha256", Buffer.from(TEST_MK, "utf8")).update("mf-qq-2fa:v1|" + expectedTag, "utf8").digest().subarray(0, 20));
+  // Validate fixed cross-language golden vector directly as well
+  const goldenSec = b32(createHmac("sha256", Buffer.from(TEST_MK, "utf8")).update("mf-qq-2fa:v1|CA1B2C3D4E5", "utf8").digest().subarray(0, 20));
+  assert.equal(goldenSec, "LYW3IDHMETAMB6GNP4LFIDD3BUJYVCN5");
+
+  const r2 = fakeR2();
+  const replyKey = toBase64Url(new Uint8Array(32).fill(7));
+  const rHashBuf = await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode("myfinder/reply/v1\0" + replyKey));
+  const rHash = Buffer.from(rHashBuf).toString("hex");
+  r2.seedJson("meta/supporter-claim-vault/v1/777.json", {
+    schema: 1, number: 777, token: tok, tier: "coffee", nick: "离线兜底友",
+    replyHash: rHash,
+  });
+  const store = createInMemoryQqVipStore({ now: () => BASE_NOW });
+  const handlerOn = createHandler({
+    updateStore: r2, now: () => BASE_NOW, supporterPublicJwk: rsaPair.publicJwk,
+    supporterLeasePrivateJwk: leasePrivateJwk, qqVipStore: store, qqBotVerifySecret: BOT_SECRET,
+    vip2faMasterKey: TEST_MK, qqVipGroupId: GROUP_ID, qqVipGroupName: "My Devices Battery VIP",
+  });
+  // 1) activate
+  const actBody = await (await handlerOn(postJson("https://fb.ugnas.cc/supporter/v1/activate", { schema: 1, token: tok, deviceId: DEV_1 }), ADDRESS)).json();
+  assert.deepEqual(actBody.offline2fa, { tag: expectedTag, secret: expectedSecret, groupId: GROUP_ID, groupName: "My Devices Battery VIP" });
+  // 2) qq-join-code
+  const joinBody = await (await handlerOn(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", { schema: 1, token: tok, deviceId: DEV_1, qqNumber: "591459380" }), ADDRESS)).json();
+  assert.deepEqual(joinBody.offline2fa, actBody.offline2fa);
+  // 3) claim-vault/fetch
+  const vaultBody = await (await handlerOn(postJson("https://fb.ugnas.cc/supporter/v1/claim-vault/fetch", { schema: 1, number: 777, replyKey }), ADDRESS)).json();
+  assert.deepEqual(vaultBody.offline2fa, actBody.offline2fa);
+
+  // 4) omitted when master key is empty; never returned on 401 failure
+  const handlerOff = createHandler({
+    updateStore: r2, now: () => BASE_NOW, supporterPublicJwk: rsaPair.publicJwk,
+    supporterLeasePrivateJwk: leasePrivateJwk, qqVipStore: store, qqBotVerifySecret: BOT_SECRET,
+  });
+  const actOff = await (await handlerOff(postJson("https://fb.ugnas.cc/supporter/v1/activate", { schema: 1, token: tok, deviceId: DEV_1 }), ADDRESS)).json();
+  assert.equal("offline2fa" in actOff, false);
+  const badAct = await handlerOn(postJson("https://fb.ugnas.cc/supporter/v1/activate", { schema: 1, token: "MF-SUP1.bad.bad", deviceId: DEV_1 }), ADDRESS);
+  assert.equal(badAct.status, 401);
+  assert.equal("offline2fa" in (await badAct.json()), false);
+});

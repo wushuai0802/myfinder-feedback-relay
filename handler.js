@@ -86,6 +86,7 @@ const PRIVATE_CLAIM_MARKER_PREFIX = "<!-- myfinder-claim-private:v1";
 const PRIVATE_SUPPLEMENT_MARKER_PREFIX = "<!-- myfinder-claim-private-supplement:v1";
 const SUPPORTER_CLAIM_INTAKE_GET_RE = /^\/supporter\/v1\/claim-intake\/([1-9]\d{0,9})$/;
 const SUPPORTER_CLAIM_INTAKE_IMG_RE = /^\/supporter\/v1\/claim-intake\/([1-9]\d{0,9})\/image\/([0-9a-f]{32}\.(?:png|jpg|webp))$/;
+const SUPPORTER_ADMIN_IMAGE_PURGE_PATH = "/supporter/v1/admin/image-purge";
 const DEFAULT_CLAIM_VAULT_FETCH_IP_HOUR_LIMIT = 20;
 const SUPPORTER_TOKEN_LEAK_RE = /MF-SUP1\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{6,})?/gi;
 const QQ_JOIN_CODE_LEAK_RE = /MFQQ-[A-Z2-9]{6,}/gi;
@@ -3311,6 +3312,81 @@ export function createHandler({
     }
   }
 
+  async function handleAdminImagePurge(request, context = {}) {
+    if (request.method !== "POST") return error(405, "invalid", { Allow: "POST", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    let text;
+    try {
+      text = await request.text();
+    } catch {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    if (text.length > 8192) return error(413, "too_large", { "Cache-Control": "no-store" });
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    if (!body || typeof body !== "object" || !Array.isArray(body.paths) || body.paths.length < 1 || body.paths.length > 20) {
+      return error(400, "invalid", { "Cache-Control": "no-store" });
+    }
+    const normalized = [];
+    for (const raw of body.paths) {
+      if (typeof raw !== "string") return error(400, "invalid", { "Cache-Control": "no-store" });
+      let suffix = raw.trim();
+      if (suffix.startsWith("/images/v1/")) suffix = suffix.slice("/images/v1/".length);
+      else if (suffix.startsWith("images/v1/")) suffix = suffix.slice("images/v1/".length);
+      else if (suffix.startsWith("/img/v1/")) suffix = suffix.slice("/img/v1/".length);
+      else if (suffix.startsWith("img/v1/")) suffix = suffix.slice("img/v1/".length);
+      const pathMatch = IMAGE_PATH_PATTERN.exec(suffix);
+      if (!pathMatch || pathMatch[0] !== suffix) {
+        return error(400, "invalid", { "Cache-Control": "no-store" });
+      }
+      normalized.push(suffix);
+    }
+    const at = now();
+    const purged = [];
+    for (const suffix of normalized) {
+      const r2Key = IMAGE_KEY_PREFIX + suffix;
+      let r2Deleted = false;
+      if (imageStore && typeof imageStore.delete === "function") {
+        try {
+          await imageStore.delete(r2Key);
+          r2Deleted = true;
+        } catch {
+          r2Deleted = false;
+        }
+      }
+      let memDeleted = false;
+      const existing = imageMemCache.get(r2Key);
+      if (existing) {
+        imageMemCache.delete(r2Key);
+        imageMemCacheBytes = Math.max(0, imageMemCacheBytes - existing.bytes.byteLength);
+        memDeleted = true;
+      }
+      mem404Put(r2Key, at);
+      let edgeDeleted = false;
+      if (imageCache && typeof imageCache.delete === "function") {
+        const cacheKey = new Request(`https://image-cache.internal${IMAGE_ROUTE_PREFIX}${suffix}`, { method: "GET" });
+        try {
+          edgeDeleted = Boolean(await imageCache.delete(cacheKey));
+        } catch {
+          edgeDeleted = false;
+        }
+      }
+      purged.push({ path: suffix, r2Deleted, memDeleted, edgeDeleted });
+    }
+    return json(200, { ok: true, purged }, { "Cache-Control": "no-store" });
+  }
+
   return async (request, info, context = {}) => {
     let isDevicePack = false;
     let isImageRoute = false;
@@ -3375,6 +3451,9 @@ export function createHandler({
       }
       if (path === SUPPORTER_CLAIM_VAULT_FETCH_PATH) {
         return await handleSupporterClaimVaultFetch(request, info);
+      }
+      if (path === SUPPORTER_ADMIN_IMAGE_PURGE_PATH) {
+        return await handleAdminImagePurge(request, context);
       }
       if (path.startsWith(SUPPORTER_CLAIM_INTAKE_PREFIX)) {
         const imgMatch = SUPPORTER_CLAIM_INTAKE_IMG_RE.exec(path);

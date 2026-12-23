@@ -107,6 +107,9 @@ function fakeEdgeCache() {
     async put(request, response) {
       store.set(request.url, response.clone());
     },
+    async delete(request) {
+      return store.delete(request.url);
+    },
   };
 }
 
@@ -536,4 +539,71 @@ test("concurrent image uploads use R2 conditional PUT CAS without losing quota c
   assert.equal(m1.status, 404);
   assert.equal(m2.status, 404);
   assert.equal(r2.getCount, getsBefore + 2);
+});
+
+test("POST /supporter/v1/admin/image-purge clears R2, memory cache, and edge cache behind Bearer auth", async () => {
+  const secret = "test-qq-bot-verify-secret-123456";
+  const r2 = fakeR2();
+  const cache = fakeEdgeCache();
+  const suffix = "2026-12/" + "1".repeat(32) + ".png";
+  await r2.put("img/v1/" + suffix, PNG_BYTES);
+  const pending = [];
+  const waitUntil = (p) => pending.push(p);
+
+  const handler = createHandler({
+    token: TOKEN,
+    fetch: fakeGithub().fetch,
+    now: () => NOW,
+    imageStore: r2,
+    imageCache: cache,
+    qqBotVerifySecret: secret,
+    log: () => {},
+  });
+
+  // Prime both memCache and edgeCache
+  const primed = await handler(new Request("https://relay.invalid/images/v1/" + suffix), ADDRESS, { waitUntil });
+  assert.equal(primed.status, 200);
+  await Promise.all(pending.splice(0));
+  assert.equal(cache.store.size, 1);
+
+  // Missing / wrong auth -> 403
+  const noAuth = await handler(new Request("https://relay.invalid/supporter/v1/admin/image-purge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths: [suffix] }),
+  }), ADDRESS);
+  assert.equal(noAuth.status, 403);
+
+  const wrongAuth = await handler(new Request("https://relay.invalid/supporter/v1/admin/image-purge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-secret-123456" },
+    body: JSON.stringify({ paths: [suffix] }),
+  }), ADDRESS);
+  assert.equal(wrongAuth.status, 403);
+
+  // Traversal path -> 400
+  const badPath = await handler(new Request("https://relay.invalid/supporter/v1/admin/image-purge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` },
+    body: JSON.stringify({ paths: ["../secret.png"] }),
+  }), ADDRESS);
+  assert.equal(badPath.status, 400);
+
+  // Valid purge clears R2, memCache, and edgeCache
+  const purgedResp = await handler(new Request("https://relay.invalid/supporter/v1/admin/image-purge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` },
+    body: JSON.stringify({ paths: ["/images/v1/" + suffix] }),
+  }), ADDRESS, { waitUntil });
+  assert.equal(purgedResp.status, 200);
+  const purgedJson = await purgedResp.json();
+  assert.equal(purgedJson.ok, true);
+  assert.equal(purgedJson.purged.length, 1);
+  assert.deepEqual(purgedJson.purged[0], { path: suffix, r2Deleted: true, memDeleted: true, edgeDeleted: true });
+  assert.equal(r2.imageKeys().length, 0);
+  assert.equal(cache.store.size, 0);
+
+  // Subsequent GET returns 404 immediately
+  const after = await handler(new Request("https://relay.invalid/images/v1/" + suffix), ADDRESS, { waitUntil });
+  assert.equal(after.status, 404);
 });

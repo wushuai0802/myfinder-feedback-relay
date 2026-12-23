@@ -185,10 +185,15 @@ function redactSecrets(text) {
 
 function isSupporterClaimDescription(text) {
   if (typeof text !== "string" || !text) return false;
-  if (/^\s*\[赞赏感谢码登记\]/m.test(text)) return true;
-  if (text.includes("赞赏感谢码登记") && CLAIM_CODE_RE.test(text)) return true;
+  if (/^\s*\[赞赏(?:感谢码|升档)登记\]/m.test(text)) return true;
+  if ((text.includes("赞赏感谢码登记") || text.includes("赞赏升档登记")) && CLAIM_CODE_RE.test(text)) return true;
   if (text.includes("付款微信名：") && text.includes("赞赏金额：")) return true;
   return false;
+}
+
+function isSupporterUpgradeDescription(text) {
+  if (typeof text !== "string" || !text) return false;
+  return /^\s*\[赞赏升档登记\]/m.test(text) || text.includes("赞赏升档登记");
 }
 
 function extractClaimCode(text) {
@@ -201,7 +206,9 @@ function isPrivateClaimIssue(issue) {
   if (!issue || typeof issue !== "object") return false;
   const body = typeof issue.body === "string" ? issue.body : "";
   const title = typeof issue.title === "string" ? issue.title : "";
-  return body.includes(PRIVATE_CLAIM_MARKER_PREFIX) || title.includes("[赞赏感谢码登记]");
+  return body.includes(PRIVATE_CLAIM_MARKER_PREFIX)
+    || title.includes("[赞赏感谢码登记]")
+    || title.includes("[赞赏升档登记]");
 }
 
 function characters(text) {
@@ -454,10 +461,11 @@ function issueContent(payload, imageUrls = []) {
   return { title, body, labels: ["in-app-feedback"] };
 }
 
-function privateClaimIssueContent(payload, claimCode, imageCount = 0) {
+function privateClaimIssueContent(payload, claimCode, imageCount = 0, isUpgrade = false) {
   const safeClaim = claimCode || "待核验";
   const markerClaim = claimCode || "NONE";
-  const title = `[程序内反馈] 其他：[赞赏感谢码登记][${safeClaim}]`;
+  const tag = isUpgrade ? "赞赏升档登记" : "赞赏感谢码登记";
+  const title = `[程序内反馈] 其他：[${tag}][${safeClaim}]`;
   const imgLine = imageCount > 0
     ? `\n\n**附带截图**：已私密转存 ${imageCount} 张（不在公开页面展示）`
     : "";
@@ -3344,7 +3352,8 @@ export function createHandler({
             : { keys: [], items: [] };
           uploadedPrivateKeys = uploadedPriv.keys;
           privateImageItems = uploadedPriv.items;
-          content = privateClaimIssueContent(payload, claimCode, privateImageItems.length);
+          const isUpgrade = isSupporterUpgradeDescription(payload.description);
+          content = privateClaimIssueContent(payload, claimCode, privateImageItems.length, isUpgrade);
         } else {
           const uploaded = payload.images.length
             ? await uploadImages(payload.images, publicImageOrigin(), at)

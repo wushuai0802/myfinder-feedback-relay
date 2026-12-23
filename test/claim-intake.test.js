@@ -331,3 +331,76 @@ test("supporter claim intake fails closed with 503 when private store is unavail
   assert.equal(res.status, 503);
   assert.equal(gh.issues.size, 0);
 });
+
+test("supporter upgrade claim routes privately with upgrade title and hides old QQ", async () => {
+  const gh = createGithubMock();
+  const r2 = createMemoryR2();
+  const handler = createHandler({
+    token: "ghp_test_token",
+    fetch: gh.fetch,
+    imageStore: r2,
+    qqBotVerifySecret: SECRET,
+  });
+
+  const upgradeDesc = [
+    "[赞赏升档登记][MF-7777]",
+    "登记类型：补差价升档",
+    "原档位：咖啡支持者",
+    "原绑定QQ：459123422",
+    "昵称：升级测试用户",
+    "付款微信名：UpgradePayerWx",
+    "渠道：微信",
+    "赞赏金额：¥10",
+    "暗号：MF-7777",
+    "付款时间：2026-12-23 15:40",
+    "版本：2.0.5",
+  ].join("\n");
+
+  const res = await handler(new Request("https://fb.ugnas.cc/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      schema: 2,
+      category: "other",
+      description: upgradeDesc,
+      diagnostics: null,
+      appVersion: "2.0.5",
+      replyKey: VALID_REPLY_KEY,
+    }),
+  }), "203.0.113.40");
+  assert.equal(res.status, 201);
+  const { number } = await res.json();
+  const issue = gh.issues.get(number);
+  assert.equal(issue.title, "[程序内反馈] 其他：[赞赏升档登记][MF-7777]");
+  assert.equal(issue.body.includes("459123422"), false);
+  assert.equal(issue.body.includes("原绑定QQ"), false);
+  assert.equal(issue.body.includes("UpgradePayerWx"), false);
+  assert.equal(issue.body.includes("¥10"), false);
+  assert.match(issue.body, /<!-- myfinder-claim-private:v1 claim=MF-7777 -->/);
+
+  const intake = await (await handler(new Request(`https://fb.ugnas.cc/supporter/v1/claim-intake/${number}`, {
+    headers: { Authorization: `Bearer ${SECRET}` },
+  }), "203.0.113.41")).json();
+  assert.equal(intake.claim, "MF-7777");
+  assert.match(intake.description, /原档位：咖啡支持者/);
+  assert.match(intake.description, /原绑定QQ：459123422/);
+
+  // Supplement on private upgrade issue must also stay private
+  const supRes = await handler(new Request("https://fb.ugnas.cc/feedback/supplement", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      schema: 1,
+      number,
+      replyKey: VALID_REPLY_KEY,
+      requestId: "33333333-3333-4333-8333-333333333333",
+      description: "升档补充 459123422",
+      diagnostics: null,
+      appVersion: "2.0.5",
+    }),
+  }), "203.0.113.40");
+  assert.equal(supRes.status, 201);
+  const pubCmt = gh.comments.get(number)[0];
+  assert.equal(pubCmt.body.includes("459123422"), false);
+  assert.match(pubCmt.body, /<!-- myfinder-claim-private-supplement:v1 request=33333333-3333-4333-8333-333333333333 images=0 -->/);
+});

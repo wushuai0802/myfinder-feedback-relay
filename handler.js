@@ -96,6 +96,9 @@ const DEFAULT_QQ_VIP_GROUP_NAME = "my finder VIP";
 const DEFAULT_QQ_VIP_ISSUE_IP_HOUR_LIMIT = 20;
 const DEFAULT_QQ_VIP_ISSUE_TOKEN_HOUR_LIMIT = 10;
 const SUPPORTER_BINDING_KEY_PREFIX = "meta/supporter-bindings/v1/";
+const SUPPORTER_REVOKED_KEY_PREFIX = "meta/supporter-revoked/v1/";
+const DYNAMIC_REVOKED_CACHE_TTL_MS = 30 * 1000;
+const DYNAMIC_REVOKED_CACHE_MAX_ENTRIES = 512;
 const SUPPORTER_BINDING_CAS_RETRIES = 5;
 const SUPPORTER_LEASE_PREFIX = "MF-LEASE1.";
 const SUPPORTER_LEASE_KEY_ID = "lease-2026";
@@ -964,6 +967,61 @@ export function createHandler({
   const normalizedSponsorAddressLimit = normalizeNonNegativeLimit(sponsorAddressHourLimit, DEFAULT_SPONSOR_ADDRESS_HOUR_LIMIT);
   const normalizedUnbindCooldownDays = normalizeNonNegativeLimit(supporterUnbindCooldownDays, DEFAULT_SUPPORTER_UNBIND_COOLDOWN_DAYS);
   const revokedHashes = parseRevokedHashes(supporterRevokedHashes);
+  const dynamicRevokedCache = new Map();
+  function setDynamicRevokedCache(tokenHash, revoked) {
+    if (dynamicRevokedCache.has(tokenHash)) dynamicRevokedCache.delete(tokenHash);
+    dynamicRevokedCache.set(tokenHash, { revoked: Boolean(revoked), expiresAt: now() + DYNAMIC_REVOKED_CACHE_TTL_MS });
+    while (dynamicRevokedCache.size > DYNAMIC_REVOKED_CACHE_MAX_ENTRIES) {
+      const oldestKey = dynamicRevokedCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      dynamicRevokedCache.delete(oldestKey);
+    }
+  }
+  async function isTokenDynamicallyRevoked(tokenHash) {
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function" || !/^[0-9a-f]{64}$/.test(tokenHash)) {
+      return false;
+    }
+    const cached = dynamicRevokedCache.get(tokenHash);
+    if (cached && cached.expiresAt > now()) return cached.revoked;
+    let obj;
+    try {
+      obj = await effectiveUpdateStore.get(`${SUPPORTER_REVOKED_KEY_PREFIX}${tokenHash}.json`);
+    } catch {
+      throw new RelayError("supporter_revoked", 503, "storage");
+    }
+    const isRev = Boolean(obj);
+    setDynamicRevokedCache(tokenHash, isRev);
+    return isRev;
+  }
+  async function writeDynamicRevocation(tokenHash, meta = {}) {
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.put !== "function" || !/^[0-9a-f]{64}$/.test(tokenHash)) {
+      return false;
+    }
+    const doc = JSON.stringify({
+      schema: 1,
+      entitlementId: String(meta.entitlementId || "").slice(0, 80),
+      offlineTag: String(meta.offlineTag || "").slice(0, 16),
+      revokedAt: String(meta.revokedAt || new Date(now()).toISOString()).slice(0, 64),
+      reason: String(meta.reason || "admin_revoke").slice(0, 64),
+    });
+    try {
+      await effectiveUpdateStore.put(`${SUPPORTER_REVOKED_KEY_PREFIX}${tokenHash}.json`, new TextEncoder().encode(doc), {
+        httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+      });
+    } catch {
+      throw new RelayError("supporter_revoked_put", 503, "storage");
+    }
+    setDynamicRevokedCache(tokenHash, true);
+    return true;
+  }
+  async function verifySupporterToken(rawHeader, options = {}) {
+    const auth = await verifySupporterHeader(rawHeader, getSupporterKey, revokedHashes, options);
+    if (!auth.ok) return auth;
+    if (await isTokenDynamicallyRevoked(auth.tokenHash)) {
+      return { ok: false, status: 403, code: "revoked" };
+    }
+    return auth;
+  }
   const supporterKeyPromises = new Map();
   function getSupporterKey(keyId = "primary") {
     const norm = typeof keyId === "string" && keyId.trim() ? keyId.trim().toLowerCase() : "primary";
@@ -2210,11 +2268,7 @@ export function createHandler({
     if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function") {
       return respond(error(404, "invalid", { "Cache-Control": "no-store" }));
     }
-    const auth = await verifySupporterHeader(
-      request.headers.get("x-myfinder-supporter"),
-      getSupporterKey,
-      revokedHashes,
-    );
+    const auth = await verifySupporterToken(request.headers.get("x-myfinder-supporter"));
     if (!auth.ok) {
       return respond(error(auth.status, auth.code, {
         "Cache-Control": "no-store",
@@ -2497,7 +2551,7 @@ export function createHandler({
     if (ipRes.retry) return error(429, "rate_limited", { "Retry-After": String(ipRes.retry), "Cache-Control": "no-store" });
     const parsed = await readSupporterActivationPayload(request);
     if (parsed.failure) { ipRes.release(); return parsed.failure; }
-    const auth = await verifySupporterHeader(parsed.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    const auth = await verifySupporterToken(parsed.token, { requireDirectTier: false });
     if (!auth.ok) {
       return error(auth.status, auth.code, { "Cache-Control": "no-store" });
     }
@@ -2586,7 +2640,7 @@ export function createHandler({
     if (ipRes.retry) return error(429, "rate_limited", { "Retry-After": String(ipRes.retry), "Cache-Control": "no-store" });
     const parsed = await readSupporterActivationPayload(request);
     if (parsed.failure) { ipRes.release(); return parsed.failure; }
-    const auth = await verifySupporterHeader(parsed.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    const auth = await verifySupporterToken(parsed.token, { requireDirectTier: false });
     if (!auth.ok) {
       return error(auth.status, auth.code, { "Cache-Control": "no-store" });
     }
@@ -2705,7 +2759,7 @@ export function createHandler({
       ipRes.release();
       return error(400, "invalid_qq", { "Cache-Control": "no-store" });
     }
-    const auth = await verifySupporterHeader(payload.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    const auth = await verifySupporterToken(payload.token, { requireDirectTier: false });
     if (!auth.ok) {
       return error(auth.status, auth.code, { "Cache-Control": "no-store" });
     }
@@ -2891,15 +2945,32 @@ export function createHandler({
       if (result?.maskedQq) body.maskedQq = result.maskedQq;
       return json(Number.isInteger(result?.status) ? result.status : 503, body, { "Cache-Control": "no-store" });
     }
+    let publicResult = result;
+    if (op === "revoke") {
+      const internalTokenHash = typeof result.tokenHash === "string" ? result.tokenHash.trim().toLowerCase() : "";
+      publicResult = { ...result };
+      delete publicResult.tokenHash;
+      if (/^[0-9a-f]{64}$/.test(internalTokenHash) && effectiveUpdateStore && typeof effectiveUpdateStore.put === "function") {
+        await writeDynamicRevocation(internalTokenHash, {
+          entitlementId: publicResult.entitlementId,
+          offlineTag: publicResult.offlineTag || "",
+          revokedAt: publicResult.revokedAt || new Date(now()).toISOString(),
+          reason: payload.reason,
+        });
+        publicResult.dynamicRevoked = true;
+      } else {
+        publicResult.dynamicRevoked = false;
+      }
+    }
     if ((op === "revoke" || op === "rebind") && normalizedQqBotWebhookUrl && normalizedQqBotWebhookSecret) {
       const targetPath = op === "revoke" ? "/myfinder-vip/v1/offline-2fa/revoke" : "/myfinder-vip/v1/offline-2fa/unbind";
       const hookBody = op === "revoke"
-        ? (result.offlineTag ? { schema: 1, tag: result.offlineTag, reason: "worker_admin_revoke" } : null)
-        : ((result.offlineTag || result.entitlementId)
+        ? (publicResult.offlineTag ? { schema: 1, tag: publicResult.offlineTag, reason: "worker_admin_revoke" } : null)
+        : ((publicResult.offlineTag || publicResult.entitlementId)
           ? {
               schema: 1,
-              ...(result.offlineTag ? { tag: result.offlineTag } : {}),
-              ...(result.entitlementId && /^[A-Za-z0-9:_-]{8,128}$/.test(result.entitlementId) ? { entitlementHash: result.entitlementId } : {}),
+              ...(publicResult.offlineTag ? { tag: publicResult.offlineTag } : {}),
+              ...(publicResult.entitlementId && /^[A-Za-z0-9:_-]{8,128}$/.test(publicResult.entitlementId) ? { entitlementHash: publicResult.entitlementId } : {}),
               reason: "worker_admin_rebind",
             }
           : null);
@@ -2928,7 +2999,7 @@ export function createHandler({
         scheduleBackground(context, hookPromise);
       }
     }
-    return json(200, result, { "Cache-Control": "no-store" });
+    return json(200, publicResult, { "Cache-Control": "no-store" });
   }
 
   async function handleSupporterQqBotOffline2faSync(request, context = {}) {
@@ -3045,7 +3116,7 @@ export function createHandler({
         || typeof payload.nick !== "string") {
       return error(400, "invalid", { "Cache-Control": "no-store" });
     }
-    const auth = await verifySupporterHeader(payload.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    const auth = await verifySupporterToken(payload.token, { requireDirectTier: false });
     if (!auth.ok) {
       return error(auth.status, auth.code, { "Cache-Control": "no-store" });
     }
@@ -3103,7 +3174,7 @@ export function createHandler({
         || !await equalHash(rec.replyHash, await replyHash(payload.replyKey))) {
       return error(403, "denied", { "Cache-Control": "no-store" });
     }
-    const auth = await verifySupporterHeader(rec.token, getSupporterKey, revokedHashes, { requireDirectTier: false });
+    const auth = await verifySupporterToken(rec.token, { requireDirectTier: false });
     if (!auth.ok) {
       return error(auth.status, auth.code, { "Cache-Control": "no-store" });
     }

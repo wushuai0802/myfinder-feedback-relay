@@ -751,7 +751,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
     }
     const likeQuery = `%${rawQuery.toLowerCase()}%`;
     const rows = allRows(sql.exec(
-      `SELECT entitlement_id, qq_number, nick, tier, join_count, bound_at, last_joined_at, revoked_at
+      `SELECT entitlement_id, token_hash, qq_number, nick, tier, join_count, bound_at, updated_at, last_joined_at, revoked_at, offline_tag
        FROM entitlement_bindings
        WHERE entitlement_id = ? OR qq_number = ? OR lower(nick) LIKE ?
        ORDER BY updated_at DESC
@@ -770,8 +770,10 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
         tierLabel: tierLabelFor(r.tier),
         joinCount: Number(r.join_count || 0),
         boundAt: r.bound_at || null,
+        updatedAt: r.updated_at || null,
         lastJoinedAt: r.last_joined_at || null,
         revokedAt: r.revoked_at || null,
+        offlineTag: r.offline_tag || (r.token_hash ? deriveOfflineTagFromHash(r.token_hash, r.tier) : ""),
       })),
     };
   }
@@ -965,6 +967,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
         status: 200,
         idempotent: true,
         entitlementId: target.entitlement_id,
+        tokenHash: target.token_hash || "",
         offlineTag: targetOfflineTag,
         qqNumber: target.qq_number,
         maskedQq: maskQq(target.qq_number),
@@ -996,6 +999,7 @@ export function runQqVipOp(sql, op, args = {}, { nowMs = Date.now(), rngBytes } 
       ok: true,
       status: 200,
       entitlementId: target.entitlement_id,
+      tokenHash: target.token_hash || "",
       offlineTag: targetOfflineTag,
       qqNumber: target.qq_number,
       maskedQq: maskQq(target.qq_number),

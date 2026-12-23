@@ -799,3 +799,112 @@ test("offline-2fa-sync prevents dual-QQ binding, merges into online issue, trigg
   assert.equal(webhookCalls[1].url, "https://bot.internal:5140/myfinder-vip/v1/offline-2fa/revoke");
   assert.equal(webhookCalls[1].body.tag, tag);
 });
+
+test("admin/revoke writes dynamic R2 revocation blocking all 6 supporter paths while keeping upgraded sibling valid", async () => {
+  const clock = BASE_NOW;
+  const rsa = await generateRsaPair();
+  const leasePair = await webcrypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const leasePrivateJwk = await webcrypto.subtle.exportKey("jwk", leasePair.privateKey);
+  const r2 = fakeR2();
+  const store = createInMemoryQqVipStore({ now: () => clock });
+  const botHeaders = { Authorization: `Bearer ${BOT_SECRET}` };
+
+  const oldTok = await signSupporterToken(rsa.privateKey, {
+    v: 1, app: "myfinder-device-battery", nick: "升档旧码", tier: "coffee", jti: "sup-dyn-old", max_dev: 3,
+  });
+  const newTok = await signSupporterToken(rsa.privateKey, {
+    v: 1, app: "myfinder-device-battery", nick: "升档新码", tier: "founder", jti: "sup-dyn-new", max_dev: 5,
+  });
+  const oldHash = sha256Hex(oldTok);
+  const newHash = sha256Hex(newTok);
+  const oldTag = "C" + oldHash.slice(0, 10).toUpperCase();
+  const newTag = "F" + newHash.slice(0, 10).toUpperCase();
+
+  r2.seedJson(`update/v2/packages/2.0.6/SHA256SUMS.txt`, "abc");
+  await r2.put("update/v2/packages/2.0.6/SHA256SUMS.txt", "deadbeef  app.zip\n");
+  const replyKeyOld = toBase64Url(new Uint8Array(32).fill(3));
+  const replyHashOld = Buffer.from(await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode("myfinder/reply/v1\0" + replyKeyOld))).toString("hex");
+  const replyKeyNew = toBase64Url(new Uint8Array(32).fill(4));
+  const replyHashNew = Buffer.from(await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode("myfinder/reply/v1\0" + replyKeyNew))).toString("hex");
+  r2.seedJson("meta/supporter-claim-vault/v1/801.json", {
+    schema: 1, number: 801, replyHash: replyHashOld, token: oldTok, tier: "coffee", nick: "升档旧码",
+  });
+  r2.seedJson("meta/supporter-claim-vault/v1/802.json", {
+    schema: 1, number: 802, replyHash: replyHashNew, token: newTok, tier: "founder", nick: "升档新码",
+  });
+
+  const handler = createHandler({
+    updateStore: r2,
+    now: () => clock,
+    supporterPublicJwk: rsa.publicJwk,
+    supporterLeasePrivateJwk: leasePrivateJwk,
+    qqVipStore: store,
+    qqBotVerifySecret: BOT_SECRET,
+    qqVipGroupId: GROUP_ID,
+    qqVipGroupName: "my finder VIP",
+  });
+
+  // Activate both tokens and bind same QQ
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/activate", { schema: 1, token: oldTok, deviceId: DEV_1 }), ADDRESS)).status, 200);
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/activate", { schema: 1, token: newTok, deviceId: DEV_1 }), ADDRESS)).status, 200);
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", { schema: 1, token: oldTok, deviceId: DEV_1, qqNumber: "555666777" }), ADDRESS)).status, 200);
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", { schema: 1, token: newTok, deviceId: DEV_1, qqNumber: "555666777" }), ADDRESS)).status, 200);
+
+  // admin/lookup returns offlineTag and updatedAt without exposing tokenHash
+  const lookupBody = await (await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/admin/lookup", {
+    schema: 1, groupId: GROUP_ID, query: "555666777",
+  }, botHeaders), ADDRESS)).json();
+  assert.equal(lookupBody.items.length, 2);
+  for (const item of lookupBody.items) {
+    assert.equal("tokenHash" in item, false);
+    assert.equal("token_hash" in item, false);
+    assert.ok(typeof item.updatedAt === "string" && item.updatedAt.length > 0);
+  }
+  const tags = new Set(lookupBody.items.map((x) => x.offlineTag));
+  assert.equal(tags.has(oldTag), true);
+  assert.equal(tags.has(newTag), true);
+
+  // Revoke only old entitlement
+  const revResp = await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-bot/admin/revoke", {
+    schema: 1, groupId: GROUP_ID, entitlementId: "jti:sup-dyn-old", qqNumber: "555666777", reason: "upgrade_superseded",
+  }, botHeaders), ADDRESS);
+  assert.equal(revResp.status, 200);
+  const revBody = await revResp.json();
+  assert.equal(revBody.dynamicRevoked, true);
+  assert.equal(revBody.offlineTag, oldTag);
+  assert.equal("tokenHash" in revBody, false);
+  assert.ok(await r2.get(`meta/supporter-revoked/v1/${oldHash}.json`));
+
+  // Old token is immediately rejected (403 revoked) on all 6 supporter verification paths
+  const oldChecks = [
+    await handler(postJson("https://fb.ugnas.cc/supporter/v1/activate", { schema: 1, token: oldTok, deviceId: DEV_1 }), ADDRESS),
+    await handler(postJson("https://fb.ugnas.cc/supporter/v1/deactivate", { schema: 1, token: oldTok, deviceId: DEV_1 }), ADDRESS),
+    await handler(new Request("https://fb.ugnas.cc/update/v2/sponsor/2.0.6/SHA256SUMS.txt", {
+      method: "GET", headers: { "X-MyFinder-Supporter": oldTok, "X-MyFinder-Device": DEV_1 },
+    }), ADDRESS),
+    await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", { schema: 1, token: oldTok, deviceId: DEV_1, qqNumber: "555666777" }), ADDRESS),
+    await handler(postJson("https://fb.ugnas.cc/supporter/v1/claim-vault/put", {
+      schema: 1, number: 803, replyHash: replyHashOld, token: oldTok, tier: "coffee", nick: "升档旧码",
+    }, botHeaders), ADDRESS),
+    await handler(postJson("https://fb.ugnas.cc/supporter/v1/claim-vault/fetch", { schema: 1, number: 801, replyKey: replyKeyOld }), ADDRESS),
+  ];
+  for (const r of oldChecks) {
+    assert.equal(r.status, 403);
+    assert.equal((await r.json()).error, "revoked");
+  }
+
+  // New upgraded founder token remains 200 OK across paths
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/activate", { schema: 1, token: newTok, deviceId: DEV_1 }), ADDRESS)).status, 200);
+  assert.equal((await handler(new Request("https://fb.ugnas.cc/update/v2/sponsor/2.0.6/SHA256SUMS.txt", {
+    method: "GET", headers: { "X-MyFinder-Supporter": newTok, "X-MyFinder-Device": DEV_1 },
+  }), ADDRESS)).status, 200);
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/qq-join-code", { schema: 1, token: newTok, deviceId: DEV_1, qqNumber: "555666777" }), ADDRESS)).status, 200);
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/claim-vault/put", {
+    schema: 1, number: 804, replyHash: replyHashNew, token: newTok, tier: "founder", nick: "升档新码",
+  }, botHeaders), ADDRESS)).status, 200);
+  assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/claim-vault/fetch", { schema: 1, number: 802, replyKey: replyKeyNew }), ADDRESS)).status, 200);
+});

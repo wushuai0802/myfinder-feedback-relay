@@ -316,7 +316,9 @@ async function readPayload(request, route = "/feedback") {
   const replies = route === "/feedback/replies";
   const baseFields = replies ? ["schema", "numbers"] : supplement ? SUPPLEMENT_FIELDS
     : payload?.schema === 2 ? [...FIELDS, "replyKey"] : FIELDS;
-  const fields = withImages ? [...baseFields, "images"] : baseFields;
+  const fields = replies && payload && typeof payload === "object" && !Array.isArray(payload) && Object.hasOwn(payload, "fresh")
+    ? [...baseFields, "fresh"]
+    : withImages ? [...baseFields, "images"] : baseFields;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)
       || Object.keys(payload).length !== fields.length
       || !fields.every((field) => Object.hasOwn(payload, field))) {
@@ -326,7 +328,8 @@ async function readPayload(request, route = "/feedback") {
     if (payload.schema !== 1 || !Array.isArray(payload.numbers)
         || payload.numbers.length < 1 || payload.numbers.length > 10
         || !payload.numbers.every(positiveInteger)
-        || new Set(payload.numbers).size !== payload.numbers.length) {
+        || new Set(payload.numbers).size !== payload.numbers.length
+        || (Object.hasOwn(payload, "fresh") && typeof payload.fresh !== "boolean")) {
       return { failure: error(400, "invalid") };
     }
     return { payload };
@@ -1417,10 +1420,10 @@ export function createHandler({
       || (BigInt(a.id) < BigInt(b.id) ? -1 : 1)).slice(-50);
   }
 
-  async function canonicalFor(number) {
+  async function canonicalFor(number, { fresh = false } = {}) {
     if (pauseSeconds()) throw new RelayError("canonical_issue", 0, "paused");
     const cached = canonicalCache.get(number);
-    if (cached && cached.expires > now()) return cached.data;
+    if (!fresh && cached && cached.expires > now()) return cached.data;
     const resource = await githubJson("canonical_issue", issueURL(number), "GET", undefined,
       { cached: cached?.resource, allowMissing: true, replyRead: true });
     let pages = [];
@@ -1453,11 +1456,11 @@ export function createHandler({
     return { ...baseItem, state, locked, comments };
   }
 
-  async function repliesFor(number) {
+  async function repliesFor(number, { fresh = false } = {}) {
     // A live breaker takes precedence even over a fresh cache entry.
     if (pauseSeconds()) throw new RelayError("replies_issue", 0, "paused");
     const cached = replyCache.get(number);
-    if (cached && cached.expires > now()) {
+    if (!fresh && cached && cached.expires > now()) {
       if (!cached.canonicalNumber) return cached.item;
       return mergeCanonicalItem(cached.item, await canonicalFor(cached.canonicalNumber));
     }
@@ -1479,7 +1482,7 @@ export function createHandler({
     replyCache.set(number, { resource, pages, item, canonicalNumber, expires: now() + REPLY_TTL });
     if (replyCache.size > 500) replyCache.delete(replyCache.keys().next().value);
     if (!canonicalNumber) return item;
-    return mergeCanonicalItem(item, await canonicalFor(canonicalNumber));
+    return mergeCanonicalItem(item, await canonicalFor(canonicalNumber, { fresh }));
   }
 
   async function replies(payload, info) {
@@ -1489,9 +1492,10 @@ export function createHandler({
     if (paused) return error(503, "unavailable", { "Retry-After": String(paused) });
     const reservation = reserveRead(key, now());
     if (reservation.retry) return limited(reservation.retry);
+    const fresh = payload.fresh === true;
     const items = [];
     for (const number of payload.numbers) {
-      try { items.push(await repliesFor(number)); }
+      try { items.push(await repliesFor(number, { fresh })); }
       catch (failure) { logFailure(failure); items.push({ number, status: "error" }); }
     }
     return json(200, { schema: 1, items });
@@ -3138,6 +3142,7 @@ export function createHandler({
     } catch {
       throw new RelayError("claim_vault_put", 503, "storage");
     }
+    replyCache.delete(payload.number);
     return json(200, { ok: true, number: payload.number, tier: auth.tier }, { "Cache-Control": "no-store" });
   }
 

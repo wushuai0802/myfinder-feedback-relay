@@ -979,3 +979,57 @@ test("untrusted, supplement, quoted, fenced, self, PR, and missing canonical mar
   assert.equal(fallback[1].status, "ok");
   assert.equal(fallback[1].state, "closed");
 });
+
+test("fresh bypasses 10-minute reply cache while reusing ETags and rejects non-boolean fresh", async () => {
+  let at = NOW;
+  let state = "open";
+  const rows = [comment(1, { body: "initial" })];
+  const { handler, calls } = setup({
+    now: () => at,
+    fetch: (url, init) => {
+      const isComments = url.includes("/comments");
+      if (init.headers["If-None-Match"]) {
+        if (isComments) {
+          return Response.json(rows, { headers: { ETag: '"c2"' } });
+        }
+        return Response.json(issue({ state, comments: rows.length }), { headers: { ETag: '"i2"' } });
+      }
+      return Response.json(isComments ? rows : issue({ state, comments: rows.length }), {
+        headers: { ETag: isComments ? '"c1"' : '"i1"' },
+      });
+    },
+  });
+
+  const postReplies = (body) => handler(new Request("https://relay.test/feedback/replies", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }), "203.0.113.99");
+
+  const first = await (await postReplies({ schema: 1, numbers: [37] })).json();
+  assert.equal(first.items[0].state, "open");
+  assert.equal(calls.length, 2);
+
+  // Within TTL without fresh: cache hit (no new upstream calls)
+  state = "closed";
+  rows.push(comment(2, { body: "approved" }));
+  at += 30_000;
+  const cached = await (await postReplies({ schema: 1, numbers: [37] })).json();
+  assert.equal(cached.items[0].state, "open");
+  assert.equal(calls.length, 2);
+
+  // Within TTL with fresh: true -> bypasses cache and reuses ETag headers
+  const refreshed = await (await postReplies({ schema: 1, numbers: [37], fresh: true })).json();
+  assert.equal(refreshed.items[0].state, "closed");
+  assert.equal(refreshed.items[0].comments.length, 2);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[2].headers["If-None-Match"], '"i1"');
+  assert.equal(calls[3].headers["If-None-Match"], '"c1"');
+
+  // Non-boolean fresh values must return 400 invalid
+  for (const badFresh of ["yes", 1, null, {}]) {
+    const res = await postReplies({ schema: 1, numbers: [37], fresh: badFresh });
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: "invalid" });
+  }
+});

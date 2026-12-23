@@ -908,3 +908,72 @@ test("admin/revoke writes dynamic R2 revocation blocking all 6 supporter paths w
   }, botHeaders), ADDRESS)).status, 200);
   assert.equal((await handler(postJson("https://fb.ugnas.cc/supporter/v1/claim-vault/fetch", { schema: 1, number: 802, replyKey: replyKeyNew }), ADDRESS)).status, 200);
 });
+
+test("claim-vault put evicts cached /feedback/replies entry for that issue", async () => {
+  const rsa = await generateRsaPair();
+  const r2 = fakeR2();
+  let upstreamState = "open";
+  let upstreamCalls = 0;
+  const mockFetch = async (url) => {
+    upstreamCalls++;
+    if (String(url).includes("/comments")) {
+      return Response.json(
+        upstreamState === "closed"
+          ? [{
+              id: 9001,
+              user: { id: 50058348 },
+              body: "感谢支持，请一键领取。",
+              created_at: "2026-12-23T16:00:00Z",
+              updated_at: "2026-12-23T16:00:00Z",
+            }]
+          : [],
+        { status: 200 },
+      );
+    }
+    return Response.json({
+      number: 950,
+      state: upstreamState,
+      locked: false,
+      comments: upstreamState === "closed" ? 1 : 0,
+      labels: [{ name: "in-app-feedback" }],
+      body: "<!-- myfinder-reply:v1 sha256=" + "a".repeat(64) + " -->",
+    }, { status: 200 });
+  };
+  const handler = createHandler({
+    token: "ghp_mock",
+    fetch: mockFetch,
+    updateStore: r2,
+    supporterPublicJwk: rsa.publicJwk,
+    qqBotVerifySecret: BOT_SECRET,
+    qqVipGroupId: GROUP_ID,
+  });
+
+  const tok = await signSupporterToken(rsa.privateKey, {
+    v: 1, app: "myfinder-device-battery", nick: "缓存核验", tier: "supporter", jti: "sup-cache-1",
+  });
+  const replyHash = "a".repeat(64);
+  const botHeaders = { Authorization: `Bearer ${BOT_SECRET}` };
+
+  // Seed cache as open
+  const r1 = await (await handler(postJson("https://fb.ugnas.cc/feedback/replies", { schema: 1, numbers: [950] }), ADDRESS)).json();
+  assert.equal(r1.items[0].state, "open");
+  assert.equal(upstreamCalls, 2);
+
+  // Still cached when state flips upstream
+  upstreamState = "closed";
+  const r2Cached = await (await handler(postJson("https://fb.ugnas.cc/feedback/replies", { schema: 1, numbers: [950] }), ADDRESS)).json();
+  assert.equal(r2Cached.items[0].state, "open");
+  assert.equal(upstreamCalls, 2);
+
+  // claim-vault/put evicts reply cache for #950
+  const putRes = await handler(postJson("https://fb.ugnas.cc/supporter/v1/claim-vault/put", {
+    schema: 1, number: 950, replyHash, token: tok, tier: "supporter", nick: "缓存核验",
+  }, botHeaders), ADDRESS);
+  assert.equal(putRes.status, 200);
+
+  // Next /feedback/replies (even without fresh: true) fetches fresh upstream state
+  const r3 = await (await handler(postJson("https://fb.ugnas.cc/feedback/replies", { schema: 1, numbers: [950] }), ADDRESS)).json();
+  assert.equal(r3.items[0].state, "closed");
+  assert.equal(r3.items[0].comments.length, 1);
+  assert.equal(upstreamCalls, 4);
+});

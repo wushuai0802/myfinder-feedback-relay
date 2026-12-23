@@ -77,8 +77,17 @@ const SUPPORTER_QQ_BOT_ADMIN_REVOKED_PATH = "/supporter/v1/qq-bot/admin/revoke";
 const SUPPORTER_CLAIM_VAULT_PUT_PATH = "/supporter/v1/claim-vault/put";
 const SUPPORTER_CLAIM_VAULT_FETCH_PATH = "/supporter/v1/claim-vault/fetch";
 const SUPPORTER_CLAIM_VAULT_KEY_PREFIX = "meta/supporter-claim-vault/v1/";
+const SUPPORTER_CLAIM_INTAKE_PREFIX = "/supporter/v1/claim-intake/";
+const SUPPORTER_CLAIM_INTAKE_KEY_PREFIX = "meta/supporter-claim-intake/v1/";
+const PRIVATE_CLAIM_MARKER_PREFIX = "<!-- myfinder-claim-private:v1";
+const PRIVATE_SUPPLEMENT_MARKER_PREFIX = "<!-- myfinder-claim-private-supplement:v1";
+const SUPPORTER_CLAIM_INTAKE_GET_RE = /^\/supporter\/v1\/claim-intake\/([1-9]\d{0,9})$/;
+const SUPPORTER_CLAIM_INTAKE_IMG_RE = /^\/supporter\/v1\/claim-intake\/([1-9]\d{0,9})\/image\/([0-9a-f]{32}\.(?:png|jpg|webp))$/;
 const DEFAULT_CLAIM_VAULT_FETCH_IP_HOUR_LIMIT = 20;
-const SUPPORTER_TOKEN_LEAK_RE = /MF-SUP1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const SUPPORTER_TOKEN_LEAK_RE = /MF-SUP1\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{6,})?/gi;
+const QQ_JOIN_CODE_LEAK_RE = /MFQQ-[A-Z2-9]{6,}/gi;
+const OFFLINE_2FA_LEAK_RE = /MF2F-[SCF][0-9A-F]{10}-[A-Z2-7]{8}/gi;
+const CLAIM_CODE_RE = /\bMF-\d{4}\b/i;
 const DEFAULT_QQ_VIP_GROUP_ID = "1141321904";
 const DEFAULT_QQ_VIP_GROUP_NAME = "my finder VIP";
 const DEFAULT_QQ_VIP_ISSUE_IP_HOUR_LIMIT = 20;
@@ -164,6 +173,35 @@ function limited(seconds) {
 
 function cleanText(text) {
   return text.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
+function redactSecrets(text) {
+  if (typeof text !== "string" || !text) return "";
+  return text
+    .replace(SUPPORTER_TOKEN_LEAK_RE, "[已自动脱敏:MF-SUP1]")
+    .replace(QQ_JOIN_CODE_LEAK_RE, "[已自动脱敏:MFQQ]")
+    .replace(OFFLINE_2FA_LEAK_RE, "[已自动脱敏:MF2F]");
+}
+
+function isSupporterClaimDescription(text) {
+  if (typeof text !== "string" || !text) return false;
+  if (/^\s*\[赞赏感谢码登记\]/m.test(text)) return true;
+  if (text.includes("赞赏感谢码登记") && CLAIM_CODE_RE.test(text)) return true;
+  if (text.includes("付款微信名：") && text.includes("赞赏金额：")) return true;
+  return false;
+}
+
+function extractClaimCode(text) {
+  if (typeof text !== "string" || !text) return "";
+  const match = CLAIM_CODE_RE.exec(text);
+  return match ? match[0].toUpperCase() : "";
+}
+
+function isPrivateClaimIssue(issue) {
+  if (!issue || typeof issue !== "object") return false;
+  const body = typeof issue.body === "string" ? issue.body : "";
+  const title = typeof issue.title === "string" ? issue.title : "";
+  return body.includes(PRIVATE_CLAIM_MARKER_PREFIX) || title.includes("[赞赏感谢码登记]");
 }
 
 function characters(text) {
@@ -347,14 +385,22 @@ async function equalHash(left, right) {
 }
 
 function supplementContent(payload, imageUrls = []) {
-  let body = `${SUPPLEMENT_PREFIX}request=${payload.requestId} -->\n来自程序内补充 · 版本 ${payload.appVersion}\n\n**描述**\n${codeBlock(payload.description)}`;
+  const safeDesc = redactSecrets(payload.description);
+  let body = `${SUPPLEMENT_PREFIX}request=${payload.requestId} -->\n来自程序内补充 · 版本 ${payload.appVersion}\n\n**描述**\n${codeBlock(safeDesc)}`;
   if (imageUrls.length) {
     body += `\n\n${imageMarkdown(imageUrls)}`;
   }
   if (payload.diagnostics !== null) {
-    body += `\n\n<details><summary>诊断信息</summary>\n\n${codeBlock(payload.diagnostics)}\n\n</details>`;
+    body += `\n\n<details><summary>诊断信息</summary>\n\n${codeBlock(redactSecrets(payload.diagnostics))}\n\n</details>`;
   }
   return { body };
+}
+
+function privateClaimSupplementContent(payload, imageCount = 0) {
+  const imgNote = imageCount > 0 ? `与 ${imageCount} 张截图` : "";
+  return {
+    body: `${SUPPLEMENT_PREFIX}request=${payload.requestId} -->\n来自程序内补充 · 版本 ${payload.appVersion}\n\n${PRIVATE_SUPPLEMENT_MARKER_PREFIX} request=${payload.requestId} images=${imageCount} -->\n（赞赏补充资料${imgNote}已转存至私密核验区，不在公开页面展示。）`,
+  };
 }
 
 // Timestamp reservations are retained for successful or uncertain writes, and removable
@@ -393,17 +439,29 @@ function codeBlock(text) {
 
 function issueContent(payload, imageUrls = []) {
   const category = CATEGORIES[payload.category];
-  const firstLine = characters(payload.description.split("\n", 1)[0]).slice(0, 40).join("");
-  const title = characters(`[程序内反馈] ${category}：${firstLine}`
+  const safeDesc = redactSecrets(payload.description);
+  const firstLine = characters(safeDesc.split("\n", 1)[0]).slice(0, 40).join("");
+  const title = redactSecrets(characters(`[程序内反馈] ${category}：${firstLine}`
     .replace(/[\r\n\u2028\u2029]/g, " ").replace(/@/g, "＠").replace(/#/g, "＃"))
-    .slice(0, 120).join("");
-  let body = `来自程序内反馈 · 版本 ${payload.appVersion}\n\n**类型**：${category}\n\n**描述**\n${codeBlock(payload.description)}`;
+    .slice(0, 120).join(""));
+  let body = `来自程序内反馈 · 版本 ${payload.appVersion}\n\n**类型**：${category}\n\n**描述**\n${codeBlock(safeDesc)}`;
   if (imageUrls.length) {
     body += `\n\n${imageMarkdown(imageUrls)}`;
   }
   if (payload.diagnostics) {
-    body += `\n\n<details><summary>诊断信息</summary>\n\n${codeBlock(payload.diagnostics)}\n\n</details>`;
+    body += `\n\n<details><summary>诊断信息</summary>\n\n${codeBlock(redactSecrets(payload.diagnostics))}\n\n</details>`;
   }
+  return { title, body, labels: ["in-app-feedback"] };
+}
+
+function privateClaimIssueContent(payload, claimCode, imageCount = 0) {
+  const safeClaim = claimCode || "待核验";
+  const markerClaim = claimCode || "NONE";
+  const title = `[程序内反馈] 其他：[赞赏感谢码登记][${safeClaim}]`;
+  const imgLine = imageCount > 0
+    ? `\n\n**附带截图**：已私密转存 ${imageCount} 张（不在公开页面展示）`
+    : "";
+  const body = `来自程序内反馈 · 版本 ${payload.appVersion}\n\n**类型**：其他\n\n**登记暗号**：${safeClaim}\n\n> 为保护个人隐私，付款昵称、金额、时间与收款截图已转存至维护者私密核验区，不在公开页面展示。${imgLine}\n\n${PRIVATE_CLAIM_MARKER_PREFIX} claim=${markerClaim} -->`;
   return { title, body, labels: ["in-app-feedback"] };
 }
 
@@ -1384,6 +1442,158 @@ export function createHandler({
   async function deleteImages(keys) {
     if (!keys.length || !imageStore || typeof imageStore.delete !== "function") return;
     await Promise.allSettled(keys.map((r2Key) => imageStore.delete(r2Key)));
+  }
+
+  async function deletePrivateClaimImages(keys) {
+    if (!keys.length || !effectiveUpdateStore || typeof effectiveUpdateStore.delete !== "function") return;
+    await Promise.allSettled(keys.map((r2Key) => effectiveUpdateStore.delete(r2Key)));
+  }
+
+  async function uploadPrivateClaimImages(images, at) {
+    if (!images.length) return { keys: [], items: [] };
+    const d = new Date(at);
+    const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+    if (imageStore && typeof imageStore.get === "function" && typeof imageStore.put === "function") {
+      await reserveMonthlyImageQuota(images, ym, at);
+    }
+    const keys = [];
+    const items = [];
+    try {
+      for (const image of images) {
+        const id = `${randomHex16()}.${image.ext}`;
+        const r2Key = `${SUPPORTER_CLAIM_INTAKE_KEY_PREFIX}img/${ym}/${id}`;
+        await effectiveUpdateStore.put(r2Key, image.bytes, {
+          httpMetadata: {
+            contentType: image.mime,
+            cacheControl: "no-store",
+          },
+        });
+        keys.push(r2Key);
+        items.push({ id, key: r2Key, mime: image.mime, ext: image.ext, bytesLen: image.bytes.byteLength });
+      }
+      return { keys, items };
+    } catch {
+      await deletePrivateClaimImages(keys);
+      throw new RelayError("image_upload", 0, "storage");
+    }
+  }
+
+  function sanitizeIntakeImageList(images) {
+    if (!Array.isArray(images)) return [];
+    return images
+      .filter((img) => img && typeof img.id === "string" && typeof img.mime === "string")
+      .map((img) => ({
+        id: img.id,
+        mime: img.mime,
+        ext: typeof img.ext === "string" ? img.ext : "",
+        bytesLen: Number.isSafeInteger(img.bytesLen) ? img.bytesLen : 0,
+      }));
+  }
+
+  async function handleSupporterClaimIntakeGet(request, numberText) {
+    if (request.method !== "GET") return error(405, "invalid", { Allow: "GET", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function") {
+      return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+    }
+    const num = Number(numberText);
+    const intakeKey = `${SUPPORTER_CLAIM_INTAKE_KEY_PREFIX}${num}.json`;
+    let obj;
+    try {
+      obj = await effectiveUpdateStore.get(intakeKey);
+    } catch {
+      throw new RelayError("claim_intake_get", 503, "storage");
+    }
+    if (!obj) return error(404, "not_found", { "Cache-Control": "no-store" });
+    let rec;
+    try {
+      rec = typeof obj.json === "function" ? await obj.json() : JSON.parse(await obj.text());
+    } catch {
+      return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+    }
+    const supplements = Array.isArray(rec?.supplements)
+      ? rec.supplements.map((s) => ({
+          requestId: typeof s?.requestId === "string" ? s.requestId : "",
+          appVersion: typeof s?.appVersion === "string" ? s.appVersion : "",
+          description: typeof s?.description === "string" ? s.description : "",
+          images: sanitizeIntakeImageList(s?.images),
+          createdAt: typeof s?.createdAt === "string" ? s.createdAt : "",
+        }))
+      : [];
+    return json(200, {
+      schema: 1,
+      number: Number.isSafeInteger(rec?.number) ? rec.number : num,
+      claim: typeof rec?.claim === "string" ? rec.claim : "",
+      appVersion: typeof rec?.appVersion === "string" ? rec.appVersion : "",
+      description: typeof rec?.description === "string" ? rec.description : "",
+      images: sanitizeIntakeImageList(rec?.images),
+      createdAt: typeof rec?.createdAt === "string" ? rec.createdAt : "",
+      supplements,
+    }, { "Cache-Control": "no-store" });
+  }
+
+  async function handleSupporterClaimIntakeImage(request, numberText, imageId) {
+    if (request.method !== "GET") return error(405, "invalid", { Allow: "GET", "Cache-Control": "no-store" });
+    if (!qqBotVerifySecret || qqBotVerifySecret.length < 16) {
+      return error(404, "invalid", { "Cache-Control": "no-store" });
+    }
+    const authHdr = (request.headers.get("authorization") || "").trim();
+    const match = /^Bearer\s+(\S+)$/i.exec(authHdr);
+    if (!match || !await equalHash(match[1], qqBotVerifySecret)) {
+      return error(403, "denied", { "Cache-Control": "no-store" });
+    }
+    if (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function") {
+      return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+    }
+    const num = Number(numberText);
+    const intakeKey = `${SUPPORTER_CLAIM_INTAKE_KEY_PREFIX}${num}.json`;
+    let metaObj;
+    try {
+      metaObj = await effectiveUpdateStore.get(intakeKey);
+    } catch {
+      throw new RelayError("claim_intake_get", 503, "storage");
+    }
+    if (!metaObj) return error(404, "not_found", { "Cache-Control": "no-store" });
+    let rec;
+    try {
+      rec = typeof metaObj.json === "function" ? await metaObj.json() : JSON.parse(await metaObj.text());
+    } catch {
+      return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+    }
+    const allImgs = [];
+    if (Array.isArray(rec?.images)) allImgs.push(...rec.images);
+    if (Array.isArray(rec?.supplements)) {
+      for (const s of rec.supplements) {
+        if (Array.isArray(s?.images)) allImgs.push(...s.images);
+      }
+    }
+    const found = allImgs.find((img) => img && img.id === imageId && typeof img.key === "string"
+      && img.key.startsWith(`${SUPPORTER_CLAIM_INTAKE_KEY_PREFIX}img/`));
+    if (!found) return error(404, "not_found", { "Cache-Control": "no-store" });
+    let imgObj;
+    try {
+      imgObj = await effectiveUpdateStore.get(found.key);
+    } catch {
+      throw new RelayError("claim_intake_img_get", 503, "storage");
+    }
+    if (!imgObj) return error(404, "not_found", { "Cache-Control": "no-store" });
+    const bytes = new Uint8Array(await imgObj.arrayBuffer());
+    const contentType = found.mime || EXT_TO_MIME[found.ext] || "application/octet-stream";
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    });
   }
 
   function scheduleBackground(context, promise) {
@@ -2746,6 +2956,10 @@ export function createHandler({
       if (address.retry) return limited(address.retry);
       const global = reserveSupplementGlobal("global", now());
       if (global.retry) { address.release(); return limited(global.retry); }
+      const privateClaim = isPrivateClaimIssue(issue);
+      if (privateClaim && (!effectiveUpdateStore || typeof effectiveUpdateStore.get !== "function" || typeof effectiveUpdateStore.put !== "function")) {
+        return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+      }
       const imageUpload = payload.images.length ? reserveImageUploadAddress(key, now()) : null;
       if (imageUpload?.retry) {
         address.release();
@@ -2753,13 +2967,58 @@ export function createHandler({
         return limited(imageUpload.retry);
       }
       let uploadedKeys = [];
+      let uploadedPrivateKeys = [];
       try {
-        const uploaded = payload.images.length
-          ? await uploadImages(payload.images, publicImageOrigin(), at)
-          : { keys: [], urls: [] };
-        uploadedKeys = uploaded.keys;
+        let commentPayload;
+        if (privateClaim) {
+          const uploadedPriv = payload.images.length
+            ? await uploadPrivateClaimImages(payload.images, at)
+            : { keys: [], items: [] };
+          uploadedPrivateKeys = uploadedPriv.keys;
+          const intakeKey = `${SUPPORTER_CLAIM_INTAKE_KEY_PREFIX}${number}.json`;
+          let existingRec = null;
+          try {
+            const obj = await effectiveUpdateStore.get(intakeKey);
+            if (obj) existingRec = typeof obj.json === "function" ? await obj.json() : JSON.parse(await obj.text());
+          } catch {
+            throw new RelayError("claim_intake_get", 502, "storage");
+          }
+          const baseRec = existingRec && typeof existingRec === "object"
+            ? existingRec
+            : {
+                schema: 1,
+                number,
+                claim: extractClaimCode(issue.title) || extractClaimCode(issue.body),
+                appVersion: payload.appVersion,
+                description: "",
+                images: [],
+                createdAt: new Date(at).toISOString(),
+                supplements: [],
+              };
+          const supplements = Array.isArray(baseRec.supplements) ? [...baseRec.supplements] : [];
+          if (!supplements.some((s) => s && s.requestId === payload.requestId)) {
+            supplements.push({
+              requestId: payload.requestId,
+              appVersion: payload.appVersion,
+              description: redactSecrets(payload.description),
+              images: uploadedPriv.items,
+              createdAt: new Date(at).toISOString(),
+            });
+          }
+          baseRec.supplements = supplements;
+          await effectiveUpdateStore.put(intakeKey, new TextEncoder().encode(JSON.stringify(baseRec)), {
+            httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+          });
+          commentPayload = privateClaimSupplementContent(payload, uploadedPriv.items.length);
+        } else {
+          const uploaded = payload.images.length
+            ? await uploadImages(payload.images, publicImageOrigin(), at)
+            : { keys: [], urls: [] };
+          uploadedKeys = uploaded.keys;
+          commentPayload = supplementContent(payload, uploaded.urls);
+        }
         const { data: comment, status: createdStatus } = await githubJson(
-          "supplement_create", issueURL(number) + "/comments", "POST", supplementContent(payload, uploaded.urls),
+          "supplement_create", issueURL(number) + "/comments", "POST", commentPayload,
         );
         const id = commentId(comment, "supplement_create", createdStatus);
         replyCache.delete(number);
@@ -2776,6 +3035,7 @@ export function createHandler({
           global.release();
           imageUpload?.release();
           await deleteImages(uploadedKeys);
+          await deletePrivateClaimImages(uploadedPrivateKeys);
         }
         throw failure;
       }
@@ -2846,6 +3106,17 @@ export function createHandler({
       }
       if (path === SUPPORTER_CLAIM_VAULT_FETCH_PATH) {
         return await handleSupporterClaimVaultFetch(request, info);
+      }
+      if (path.startsWith(SUPPORTER_CLAIM_INTAKE_PREFIX)) {
+        const imgMatch = SUPPORTER_CLAIM_INTAKE_IMG_RE.exec(path);
+        if (imgMatch) {
+          return await handleSupporterClaimIntakeImage(request, imgMatch[1], imgMatch[2]);
+        }
+        const getMatch = SUPPORTER_CLAIM_INTAKE_GET_RE.exec(path);
+        if (getMatch) {
+          return await handleSupporterClaimIntakeGet(request, getMatch[1]);
+        }
+        return error(404, "invalid", { "Cache-Control": "no-store" });
       }
       if (path === "/health") {
         return request.method === "GET" ? json(200, { ok: true }) : error(405, "invalid", { Allow: "GET" });
@@ -2991,7 +3262,7 @@ export function createHandler({
         if (counts[0].value >= normalizedGlobalHourLimit) return limited(3600);
         if (counts[1].value >= normalizedGlobalDayLimit) return limited(86400);
 
-        const content = issueContent({ category: cat, description: desc, diagnostics: diag, appVersion: ver }, []);
+        const content = issueContent({ category: cat, description: redactSecrets(desc), diagnostics: diag === null ? null : redactSecrets(diag), appVersion: ver }, []);
         if (recordId) content.body += `\n\n<!-- myfinder-feishu:v1 record=${recordId} -->`;
         const { data: createdIssue, status: cStatus } = await githubJson("create", `https://api.github.com/repos/${repo}/issues`, "POST", content);
         if (!Number.isSafeInteger(createdIssue?.number) || createdIssue.number < 1) {
@@ -3021,7 +3292,11 @@ export function createHandler({
         return await replies(payload, info);
       }
       if (disabled || typeof token !== "string" || !token) return error(503, "disabled");
-      if (payload.images.length && (imagesDisabled || !imageStore || typeof imageStore.put !== "function")) {
+      const isPrivateClaim = isSupporterClaimDescription(payload.description);
+      if (isPrivateClaim && (!effectiveUpdateStore || typeof effectiveUpdateStore.put !== "function")) {
+        return error(503, "vault_unavailable", { "Cache-Control": "no-store" });
+      }
+      if (!isPrivateClaim && payload.images.length && (imagesDisabled || !imageStore || typeof imageStore.put !== "function")) {
         return error(503, "images_unavailable");
       }
       const paused = pauseSeconds();
@@ -3041,6 +3316,7 @@ export function createHandler({
         return limited(imageUpload.retry);
       }
       let uploadedKeys = [];
+      let uploadedPrivateKeys = [];
       try {
         // Both searches must succeed; an upstream error must never open the gate.
         const counts = await Promise.allSettled([
@@ -3058,17 +3334,59 @@ export function createHandler({
           return limited(86400);
         }
 
-        const uploaded = payload.images.length
-          ? await uploadImages(payload.images, publicImageOrigin(), at)
-          : { keys: [], urls: [] };
-        uploadedKeys = uploaded.keys;
-        const content = issueContent(payload, uploaded.urls);
+        let content;
+        let claimCode = "";
+        let privateImageItems = [];
+        if (isPrivateClaim) {
+          claimCode = extractClaimCode(payload.description);
+          const uploadedPriv = payload.images.length
+            ? await uploadPrivateClaimImages(payload.images, at)
+            : { keys: [], items: [] };
+          uploadedPrivateKeys = uploadedPriv.keys;
+          privateImageItems = uploadedPriv.items;
+          content = privateClaimIssueContent(payload, claimCode, privateImageItems.length);
+        } else {
+          const uploaded = payload.images.length
+            ? await uploadImages(payload.images, publicImageOrigin(), at)
+            : { keys: [], urls: [] };
+          uploadedKeys = uploaded.keys;
+          content = issueContent(payload, uploaded.urls);
+        }
         if (payload.schema === 2) {
           content.body += `\n\n${REPLY_NOTICE}\n<!-- myfinder-reply:v1 sha256=${await replyHash(payload.replyKey)} -->`;
         }
         const { data: issue, status } = await githubJson("create", `https://api.github.com/repos/${repo}/issues`, "POST", content);
         if (!Number.isSafeInteger(issue?.number) || issue.number < 1) {
           throw new RelayError("create", status, "bad_body");
+        }
+        if (isPrivateClaim) {
+          const intakeKey = `${SUPPORTER_CLAIM_INTAKE_KEY_PREFIX}${issue.number}.json`;
+          const intakeBytes = new TextEncoder().encode(JSON.stringify({
+            schema: 1,
+            number: issue.number,
+            claim: claimCode,
+            appVersion: payload.appVersion,
+            description: redactSecrets(payload.description),
+            images: privateImageItems,
+            createdAt: new Date(at).toISOString(),
+            supplements: [],
+          }));
+          let stored = false;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              await effectiveUpdateStore.put(intakeKey, intakeBytes, {
+                httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+              });
+              stored = true;
+              break;
+            } catch {
+              // Retry once before failing closed.
+            }
+          }
+          if (!stored) {
+            await deletePrivateClaimImages(uploadedPrivateKeys);
+            throw new RelayError("claim_intake_put", 502, "storage");
+          }
         }
         entry.successes.push(now());
         return json(201, { number: issue.number, url: `https://github.com/${repo}/issues/${issue.number}`,
@@ -3083,6 +3401,7 @@ export function createHandler({
         }
         if (isDefiniteGithubRejection(failure)) {
           await deleteImages(uploadedKeys);
+          await deletePrivateClaimImages(uploadedPrivateKeys);
         }
         throw failure;
       } finally {
